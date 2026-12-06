@@ -218,6 +218,24 @@ func TestClient_Get_RedactsAuthorizationValueEchoedIn422Body(t *testing.T) {
 	assert.NotContains(t, err.Error(), "Authorization:")
 }
 
+func TestClient_Get_RedactsBareBearerTokenEchoedIn422Body(t *testing.T) {
+	const token = "censys_pat_super_secret_value"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_, _ = w.Write([]byte(`{"detail":"bad token ` + token + `"}`))
+	}))
+	defer server.Close()
+
+	c := client.NewNoRetry()
+	_, err := c.GetWithHeaders(context.Background(), server.URL, map[string]string{
+		"Authorization": "Bearer " + token,
+	})
+
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), token)
+	assert.Contains(t, err.Error(), "REDACTED")
+}
+
 func TestClient_Get_RateLimitErrorOmitsBody(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusTooManyRequests)
