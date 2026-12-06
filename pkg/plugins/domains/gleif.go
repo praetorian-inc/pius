@@ -5,12 +5,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/http"
 	"net/url"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/praetorian-inc/pius/pkg/client"
 	"github.com/praetorian-inc/pius/pkg/lib/strutil"
 	"github.com/praetorian-inc/pius/pkg/plugins"
+	whoisdata "github.com/praetorian-inc/pius/pkg/whois/data"
 )
 
 func init() {
@@ -29,6 +33,9 @@ func NewGLEIFPlugin(c *client.Client) *GLEIFPlugin {
 //  2. Fetch direct and ultimate parent entities
 //  3. Fetch all direct subsidiaries (paginated)
 //  4. Fetch siblings — children of each parent that aren't the primary entity
+//  5. Fetch international branches of each emitted entity whose record exposes branches
+//  6. Search for residual active LEIs whose legal name starts with the brand
+//     and that have no parent, head-office, or fund-manager relationship
 //
 // All enrichment steps are best-effort: HTTP errors log a warning and continue.
 // Phase 0 (independent): requires only OrgName.
@@ -45,6 +52,25 @@ type GLEIFPlugin struct {
 var gleifHeaders = map[string]string{
 	"Accept": "application/json",
 }
+
+const (
+	// maxUnlinkedMatches is the contains-filter total from
+	// filter[entity.legalName], not a prefix count. A brand whose contains
+	// search exceeds this never enters name expansion.
+	maxUnlinkedMatches = 50
+	maxGLEIFPages      = 100
+	minBrandLen        = 4
+
+	// unlinkedBrandScore is one independent signal: a legal-name prefix match
+	// with no filed relationship. It is below the sibling relationship signal
+	// (30), so the same resolution rank stays strictly below a sibling:
+	// top candidate 15+20=35, later candidate 10+20=30 (sibling totals 45 and 40).
+	// 35 is ConfidenceLow, so a top-candidate residual is not under the
+	// documented noise floor. Both totals are below ConfidenceHigh, so
+	// NeedsReview is true. Organization-name preseeds are not discarded below
+	// ConfidenceLow; the comparison that matters is the sibling band.
+	unlinkedBrandScore = 20
+)
 
 func (p *GLEIFPlugin) Name() string { return "gleif" }
 func (p *GLEIFPlugin) Description() string {
@@ -85,23 +111,30 @@ func (p *GLEIFPlugin) Run(ctx context.Context, input plugins.Input) ([]plugins.F
 	p.primaryName = primary.Attributes.Entity.LegalName.Name
 	p.candidateRank = candidateRank
 
-	findings := []plugins.Finding{p.recordToPreseed(*primary, "primary", "")}
+	var out gleifResults
+	out.addHierarchy(p.recordToPreseed(*primary, "primary", ""), *primary, "primary")
 
-	parents, directParentName := p.enrichParents(ctx, primary, &findings)
+	parents, directParentName := p.enrichParents(ctx, primary, &out)
 	if directParentName != "" {
-		findings[0].Data["corporate_parent"] = directParentName
+		out.findings[0].Data["corporate_parent"] = directParentName
 	}
 
-	if err := p.enrichChildren(ctx, primary.ID, "", "subsidiary", p.primaryName, &findings); err != nil {
-		return uniqueFindings(findings), err
+	if err := p.enrichChildren(ctx, primary.ID, "", "subsidiary", p.primaryName, &out); err != nil {
+		return uniqueFindings(out.findings), err
 	}
 	for _, parent := range parents {
-		if err := p.enrichChildren(ctx, parent.lei, primary.ID, "sibling", parent.name, &findings); err != nil {
-			return uniqueFindings(findings), err
+		if err := p.enrichChildren(ctx, parent.lei, primary.ID, "sibling", parent.name, &out); err != nil {
+			return uniqueFindings(out.findings), err
 		}
 	}
+	if err := p.enrichBranches(ctx, &out); err != nil {
+		return uniqueFindings(out.findings), err
+	}
+	if err := p.expandUnlinked(ctx, primary, &out); err != nil {
+		return uniqueFindings(out.findings), err
+	}
 
-	return uniqueFindings(findings), nil
+	return uniqueFindings(out.findings), nil
 }
 
 type gleifParent struct {
@@ -109,10 +142,45 @@ type gleifParent struct {
 	name string
 }
 
+type gleifBranchHost struct {
+	lei      string
+	name     string
+	relation string
+}
+
+type gleifResults struct {
+	findings        []plugins.Finding
+	branchHosts     []gleifBranchHost
+	seenBranchHosts map[string]struct{}
+}
+
+func (r *gleifResults) addHierarchy(finding plugins.Finding, record leiRecord, relation string) {
+	r.findings = append(r.findings, finding)
+	if record.ID == "" || record.Attributes.Entity.LegalName.Name == "" || !hasBranches(record) {
+		return
+	}
+	if r.seenBranchHosts == nil {
+		r.seenBranchHosts = make(map[string]struct{})
+	}
+	if _, ok := r.seenBranchHosts[record.ID]; ok {
+		return
+	}
+	r.seenBranchHosts[record.ID] = struct{}{}
+	r.branchHosts = append(r.branchHosts, gleifBranchHost{
+		lei:      record.ID,
+		name:     record.Attributes.Entity.LegalName.Name,
+		relation: relation,
+	})
+}
+
+func hasBranches(record leiRecord) bool {
+	return record.Relationships.Branches.Links["related"] != ""
+}
+
 // enrichParents fetches direct and ultimate parent entities, emits findings for
 // each, and returns their confirmed GLEIF names for primary and sibling metadata.
 // Best-effort: errors log and continue.
-func (p *GLEIFPlugin) enrichParents(ctx context.Context, primary *leiRecord, findings *[]plugins.Finding) ([]gleifParent, string) {
+func (p *GLEIFPlugin) enrichParents(ctx context.Context, primary *leiRecord, out *gleifResults) ([]gleifParent, string) {
 	if !hasParent(primary) {
 		return nil, ""
 	}
@@ -126,14 +194,14 @@ func (p *GLEIFPlugin) enrichParents(ctx context.Context, primary *leiRecord, fin
 		return nil, ""
 	}
 
-	directParentName := p.emitRelated(ctx, directLEI, "direct-parent", findings)
+	directParentName := p.emitRelated(ctx, directLEI, "direct-parent", out)
 	parents := []gleifParent{{lei: directLEI, name: directParentName}}
 
 	ultimateLEI, err := p.getUltimateParent(ctx, primary.ID)
 	if err != nil {
 		log.Printf("[gleif] ultimate parent failed for %s: %v", primary.ID, err)
 	} else if ultimateLEI != "" && ultimateLEI != directLEI {
-		ultimateParentName := p.emitRelated(ctx, ultimateLEI, "ultimate-parent", findings)
+		ultimateParentName := p.emitRelated(ctx, ultimateLEI, "ultimate-parent", out)
 		parents = append(parents, gleifParent{lei: ultimateLEI, name: ultimateParentName})
 	}
 
@@ -142,7 +210,7 @@ func (p *GLEIFPlugin) enrichParents(ctx context.Context, primary *leiRecord, fin
 
 // emitRelated fetches a single LEI record, emits a preseed finding, and returns
 // the legal name GLEIF supplied for that record.
-func (p *GLEIFPlugin) emitRelated(ctx context.Context, lei, relation string, findings *[]plugins.Finding) string {
+func (p *GLEIFPlugin) emitRelated(ctx context.Context, lei, relation string, out *gleifResults) string {
 	record, err := p.getRecord(ctx, lei)
 	if err != nil {
 		log.Printf("[gleif] %s record failed for %s: %v", relation, lei, err)
@@ -152,13 +220,13 @@ func (p *GLEIFPlugin) emitRelated(ctx context.Context, lei, relation string, fin
 	if finding.Value == "" {
 		return ""
 	}
-	*findings = append(*findings, finding)
+	out.addHierarchy(finding, *record, relation)
 	return record.Attributes.Entity.LegalName.Name
 }
 
 // enrichChildren fetches children of lei, emits findings for each (skipping
 // excludeLEI), and returns a context error if the context is cancelled.
-func (p *GLEIFPlugin) enrichChildren(ctx context.Context, lei, excludeLEI, relation, corporateParent string, findings *[]plugins.Finding) error {
+func (p *GLEIFPlugin) enrichChildren(ctx context.Context, lei, excludeLEI, relation, corporateParent string, out *gleifResults) error {
 	children, err := p.getChildren(ctx, lei)
 	if err != nil && ctx.Err() != nil {
 		return ctx.Err()
@@ -167,7 +235,7 @@ func (p *GLEIFPlugin) enrichChildren(ctx context.Context, lei, excludeLEI, relat
 		if child.ID == excludeLEI || child.Attributes.Entity.LegalName.Name == "" {
 			continue
 		}
-		*findings = append(*findings, p.recordToPreseed(child, relation, corporateParent))
+		out.addHierarchy(p.recordToPreseed(child, relation, corporateParent), child, relation)
 	}
 	return nil
 }
@@ -176,6 +244,286 @@ func uniqueFindings(findings []plugins.Finding) []plugins.Finding {
 	return strutil.UniqueFunc(findings, func(f plugins.Finding) [2]string {
 		return [2]string{string(f.Type), f.Value}
 	})
+}
+
+// enrichBranches fetches international branches of emitted hierarchy entities
+// whose records expose a branches relation. One hop: branches discovered here
+// are not themselves expanded. A missing branches relation is normal and is not
+// logged.
+func (p *GLEIFPlugin) enrichBranches(ctx context.Context, out *gleifResults) error {
+	seen := leiSet(out.findings)
+	for _, host := range out.branchHosts {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if host.lei == "" || host.lei == "." || host.lei == ".." {
+			continue
+		}
+		branches, err := p.getRelationRecords(ctx, host.lei, "branches")
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if !isNotFound(err) {
+				log.Printf("[gleif] branches failed for %s: %v", host.lei, err)
+			}
+			continue
+		}
+		branchRelation := "branch"
+		if host.relation == "sibling" {
+			branchRelation = "sibling-branch"
+		}
+		for _, branch := range branches {
+			name := branch.Attributes.Entity.LegalName.Name
+			if branch.ID == "" || name == "" || branch.Attributes.Entity.Status != "ACTIVE" {
+				continue
+			}
+			if _, ok := seen[branch.ID]; ok {
+				continue
+			}
+			out.findings = append(out.findings, p.recordToPreseed(branch, branchRelation, host.name))
+			seen[branch.ID] = struct{}{}
+		}
+	}
+	return nil
+}
+
+// expandUnlinked searches GLEIF for active legal names containing the brand
+// and emits only residual matches: leading brand prefix, no parent
+// relationship-record, no head-office, no fund-manager. The 50 cap is the
+// contains-filter total. HTTP failures leave hierarchy findings in place.
+func (p *GLEIFPlugin) expandUnlinked(ctx context.Context, primary *leiRecord, out *gleifResults) error {
+	brand := gleifBrandTokens(p.primaryName)
+	query := strings.Join(brand, " ")
+	if utf8.RuneCountInString(query) < minBrandLen {
+		return nil
+	}
+	records, capped, err := p.searchActiveByLegalName(ctx, query)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		log.Printf("[gleif] unlinked search failed for %q: %v", query, err)
+		return nil
+	}
+	if capped {
+		log.Printf("[gleif] unlinked search for %q exceeded %d active matches; skipping", query, maxUnlinkedMatches)
+		return nil
+	}
+	seen := leiSet(out.findings)
+	for _, record := range records {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		name := record.Attributes.Entity.LegalName.Name
+		if record.ID == "" || record.ID == primary.ID || name == "" || record.Attributes.Entity.Status != "ACTIVE" {
+			continue
+		}
+		if _, ok := seen[record.ID]; ok || !legalNameHasBrandPrefix(name, brand) || !isResidualUnlinked(record) {
+			continue
+		}
+		reason, err := p.reportingExceptionReason(ctx, record)
+		if err != nil {
+			return err
+		}
+		finding := p.recordToPreseed(record, "brand-match", "")
+		plugins.AddConfidence(&finding, unlinkedBrandScore, unlinkedJustification(name, query, reason))
+		out.findings = append(out.findings, finding)
+		seen[record.ID] = struct{}{}
+	}
+	return nil
+}
+
+func unlinkedJustification(name, brand, reason string) string {
+	justification := fmt.Sprintf("Matched %q by GLEIF legal-name search for %q with no filed parent, head-office, or fund-manager relationship", name, brand)
+	if reason != "" {
+		justification += fmt.Sprintf("; reporting exception %s", reason)
+	}
+	return justification
+}
+
+func (p *GLEIFPlugin) searchActiveByLegalName(ctx context.Context, brand string) ([]leiRecord, bool, error) {
+	var all []leiRecord
+	for page := 1; ; page++ {
+		u := fmt.Sprintf("%s/lei-records?filter[entity.legalName]=%s&filter[entity.status]=ACTIVE&page[size]=%d&page[number]=%d",
+			p.gleifBase(), url.QueryEscape(brand), maxUnlinkedMatches, page)
+		body, err := p.client.GetWithHeaders(ctx, u, gleifHeaders)
+		if err != nil {
+			return nil, false, err
+		}
+		var resp leiChildrenResponse
+		if err := json.Unmarshal(body, &resp); err != nil {
+			return nil, false, fmt.Errorf("gleif: legal name search parse: %w", err)
+		}
+		if resp.Meta.Pagination.Total > maxUnlinkedMatches {
+			return nil, true, nil
+		}
+		all = append(all, resp.Data...)
+		if len(all) > maxUnlinkedMatches {
+			return nil, true, nil
+		}
+		if len(resp.Data) == 0 ||
+			resp.Meta.Pagination.LastPage == 0 ||
+			resp.Meta.Pagination.CurrentPage >= resp.Meta.Pagination.LastPage ||
+			page >= resp.Meta.Pagination.LastPage ||
+			page >= maxGLEIFPages {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return all, false, ctx.Err()
+		default:
+		}
+	}
+	return all, false, nil
+}
+
+func (p *GLEIFPlugin) reportingExceptionReason(ctx context.Context, record leiRecord) (string, error) {
+	if record.ID == "" || record.ID == "." || record.ID == ".." {
+		return "", nil
+	}
+	checks := []struct {
+		entry    leiRelationshipEntry
+		endpoint string
+	}{
+		{record.Relationships.DirectParent, "direct-parent-reporting-exception"},
+		{record.Relationships.UltimateParent, "ultimate-parent-reporting-exception"},
+	}
+	for _, check := range checks {
+		if check.entry.Links["reporting-exception"] == "" {
+			continue
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		u := fmt.Sprintf("%s/lei-records/%s/%s", p.gleifBase(), url.PathEscape(record.ID), check.endpoint)
+		body, err := p.client.GetWithHeaders(ctx, u, gleifHeaders)
+		if err != nil {
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			log.Printf("[gleif] reporting exception failed for %s (%s): %v", record.ID, check.endpoint, err)
+			continue
+		}
+		var resp struct {
+			Data struct {
+				Attributes struct {
+					Reason string `json:"reason"`
+				} `json:"attributes"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(body, &resp); err != nil {
+			log.Printf("[gleif] reporting exception parse: %v", err)
+			continue
+		}
+		if resp.Data.Attributes.Reason != "" {
+			return resp.Data.Attributes.Reason, nil
+		}
+	}
+	return "", nil
+}
+
+func leiSet(findings []plugins.Finding) map[string]struct{} {
+	seen := make(map[string]struct{})
+	for _, finding := range findings {
+		if lei, _ := finding.Data["lei"].(string); lei != "" {
+			seen[lei] = struct{}{}
+		}
+	}
+	return seen
+}
+
+func isGLEIFWordStart(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r)
+}
+
+func isGLEIFIntraWordPunct(r rune) bool {
+	return r == '.' || r == '\'' || r == '’' || r == '&'
+}
+
+// gleifTokens splits a GLEIF legal name into lowercased Unicode tokens.
+// Letters and digits from all scripts stay intact so non-Latin prefixes are
+// preserved and accented Latin words are not split. Intra-word ".", "'",
+// and "&" stay inside tokens (e.g. "booking.com", "u.s.a", "j.p", "l'oréal",
+// "at&t") while outer punctuation and hyphens split.
+func gleifTokens(s string) []string {
+	runes := []rune(strings.ToLower(s))
+	var tokens []string
+	var buf strings.Builder
+	flush := func() {
+		if buf.Len() > 0 {
+			tokens = append(tokens, buf.String())
+			buf.Reset()
+		}
+	}
+	for i, r := range runes {
+		switch {
+		case isGLEIFWordStart(r):
+			buf.WriteRune(r)
+		case unicode.Is(unicode.Mn, r) && buf.Len() > 0:
+			buf.WriteRune(r)
+		case isGLEIFIntraWordPunct(r) && buf.Len() > 0 && i+1 < len(runes) && isGLEIFWordStart(runes[i+1]):
+			if r == '’' {
+				r = '\''
+			}
+			buf.WriteRune(r)
+		default:
+			flush()
+		}
+	}
+	flush()
+	return tokens
+}
+
+// gleifBrandTokens strips only trailing legal-suffix tokens (including dotted
+// forms such as "N.V." or "B.V."). Leading and interior tokens that coincide
+// with legal suffixes (e.g. "SL" in "SL Green Realty Corp." or "Company" in
+// "Zurich Holding Company Of America, Inc.") are preserved.
+func gleifBrandTokens(name string) []string {
+	tokens := gleifTokens(name)
+	end := len(tokens)
+	for end > 0 {
+		key := strings.ReplaceAll(tokens[end-1], ".", "")
+		if !whoisdata.LegalSuffixes[key] {
+			break
+		}
+		end--
+	}
+	return tokens[:end]
+}
+
+func legalNameHasBrandPrefix(legalName string, brand []string) bool {
+	if len(brand) == 0 {
+		return false
+	}
+	tokens := gleifTokens(legalName)
+	if len(tokens) < len(brand) {
+		return false
+	}
+	for i, token := range brand {
+		if tokens[i] != token {
+			return false
+		}
+	}
+	return true
+}
+
+func isResidualUnlinked(record leiRecord) bool {
+	if hasRelationshipRecord(record.Relationships.DirectParent) || hasRelationshipRecord(record.Relationships.UltimateParent) {
+		return false
+	}
+	if len(record.Relationships.HeadOffice.Links) > 0 || len(record.Relationships.FundManager.Links) > 0 {
+		return false
+	}
+	return true
+}
+
+func hasRelationshipRecord(entry leiRelationshipEntry) bool {
+	return entry.Links["relationship-record"] != ""
+}
+
+func isNotFound(err error) bool {
+	return err != nil && strings.Contains(err.Error(), fmt.Sprintf("status %d", http.StatusNotFound))
 }
 
 // resolveEntity resolves a company name to a GLEIF entity with corporate
@@ -286,20 +634,35 @@ func (p *GLEIFPlugin) getUltimateParent(ctx context.Context, lei string) (string
 }
 
 func (p *GLEIFPlugin) getChildren(ctx context.Context, lei string) ([]leiRecord, error) {
+	records, err := p.getRelationRecords(ctx, lei, "direct-children")
+	if err != nil {
+		return records, fmt.Errorf("gleif: children of %s: %w", lei, err)
+	}
+	return records, nil
+}
+
+func (p *GLEIFPlugin) getRelationRecords(ctx context.Context, lei, relation string) ([]leiRecord, error) {
+	if lei == "" || lei == "." || lei == ".." {
+		return nil, nil
+	}
 	var all []leiRecord
 	for page := 1; ; page++ {
-		u := fmt.Sprintf("%s/lei-records/%s/direct-children?page[size]=200&page[number]=%d",
-			p.gleifBase(), url.PathEscape(lei), page)
+		u := fmt.Sprintf("%s/lei-records/%s/%s?page[size]=200&page[number]=%d",
+			p.gleifBase(), url.PathEscape(lei), relation, page)
 		body, err := p.client.GetWithHeaders(ctx, u, gleifHeaders)
 		if err != nil {
-			return all, fmt.Errorf("gleif: children page %d of %s: %w", page, lei, err)
+			return all, fmt.Errorf("gleif: %s page %d of %s: %w", relation, page, lei, err)
 		}
 		var resp leiChildrenResponse
 		if err := json.Unmarshal(body, &resp); err != nil {
-			return all, fmt.Errorf("gleif: children parse: %w", err)
+			return all, fmt.Errorf("gleif: %s parse: %w", relation, err)
 		}
 		all = append(all, resp.Data...)
-		if resp.Meta.Pagination.CurrentPage >= resp.Meta.Pagination.LastPage {
+		if len(resp.Data) == 0 ||
+			resp.Meta.Pagination.LastPage == 0 ||
+			resp.Meta.Pagination.CurrentPage >= resp.Meta.Pagination.LastPage ||
+			page >= resp.Meta.Pagination.LastPage ||
+			page >= maxGLEIFPages {
 			break
 		}
 		select {
@@ -315,8 +678,7 @@ func (p *GLEIFPlugin) getChildren(ctx context.Context, lei string) ([]leiRecord,
 
 // hasParent reports whether the record has a registered direct parent LEI.
 func hasParent(record *leiRecord) bool {
-	_, ok := record.Relationships.DirectParent.Links["relationship-record"]
-	return ok
+	return hasRelationshipRecord(record.Relationships.DirectParent)
 }
 
 // recordToPreseed converts a GLEIF LEI record to a FindingPreseed with
@@ -369,6 +731,12 @@ func (p *GLEIFPlugin) recordToPreseed(record leiRecord, relation, corporateParen
 	case "sibling":
 		plugins.AddConfidence(&f, 30,
 			fmt.Sprintf("Shares corporate parent with %q (discovered via LEI hierarchy)", p.primaryName))
+	case "branch":
+		plugins.AddConfidence(&f, 50,
+			fmt.Sprintf("LEI registry lists %q as international branch of %q", name, corporateParent))
+	case "sibling-branch":
+		plugins.AddConfidence(&f, 30,
+			fmt.Sprintf("LEI registry lists %q as international branch of sibling %q", name, corporateParent))
 	}
 
 	return f
@@ -457,7 +825,11 @@ type leiAddress struct {
 }
 
 type leiRelationships struct {
-	DirectParent leiRelationshipEntry `json:"direct-parent"`
+	DirectParent   leiRelationshipEntry `json:"direct-parent"`
+	UltimateParent leiRelationshipEntry `json:"ultimate-parent"`
+	HeadOffice     leiRelationshipEntry `json:"head-office"`
+	FundManager    leiRelationshipEntry `json:"fund-manager"`
+	Branches       leiRelationshipEntry `json:"branches"`
 }
 
 type leiRelationshipEntry struct {
