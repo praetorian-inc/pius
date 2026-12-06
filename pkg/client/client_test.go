@@ -236,6 +236,25 @@ func TestClient_Get_RedactsBareBearerTokenEchoedIn422Body(t *testing.T) {
 	assert.Contains(t, err.Error(), "REDACTED")
 }
 
+func TestClient_Get_RedactsPercentEncodedQuerySecretEchoedIn422Body(t *testing.T) {
+	const secret = "abc+123=="
+	const encoded = "abc%2B123%3D%3D"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte("bad query " + r.URL.RawQuery))
+	}))
+	defer server.Close()
+
+	c := client.NewNoRetry()
+	_, err := c.Get(context.Background(), server.URL+"?key="+encoded+"&query=test")
+
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), secret)
+	assert.NotContains(t, err.Error(), encoded)
+	assert.Contains(t, err.Error(), "REDACTED")
+	assert.Contains(t, err.Error(), "query=test")
+}
+
 func TestClient_Get_RedactsAPIKeyHeadersEchoedIn422Body(t *testing.T) {
 	const apolloKey = "apollo_live_key_value"
 	const trailsKey = "securitytrails_key_value"

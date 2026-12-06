@@ -175,7 +175,7 @@ func redactSnippet(snippet, rawURL string, headers http.Header) string {
 	if parsed, err := url.Parse(rawURL); err == nil {
 		q := parsed.Query()
 		for _, key := range []string{"key", "apikey", "api_key", "token", "access_token"} {
-			snippet = replaceSecret(snippet, q.Get(key))
+			snippet = replaceQuerySecret(snippet, q.Get(key))
 		}
 	}
 	for name, values := range headers {
@@ -195,6 +195,14 @@ func redactSnippet(snippet, rawURL string, headers http.Header) string {
 func credentialHeader(name string) bool {
 	lower := strings.ToLower(name)
 	return strings.Contains(lower, "key") || strings.Contains(lower, "token") || strings.Contains(lower, "auth")
+}
+
+func replaceQuerySecret(snippet, value string) string {
+	snippet = replaceSecret(snippet, value)
+	escaped := url.QueryEscape(value)
+	snippet = replaceSecret(snippet, escaped)
+	// url.Values.Encode uses '+' for spaces; QueryEscape uses %20.
+	return replaceSecret(snippet, strings.ReplaceAll(escaped, "%20", "+"))
 }
 
 func replaceSecret(snippet, secret string) string {
