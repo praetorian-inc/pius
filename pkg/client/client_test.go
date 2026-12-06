@@ -236,6 +236,27 @@ func TestClient_Get_RedactsBareBearerTokenEchoedIn422Body(t *testing.T) {
 	assert.Contains(t, err.Error(), "REDACTED")
 }
 
+func TestClient_Get_RedactsAPIKeyHeadersEchoedIn422Body(t *testing.T) {
+	const apolloKey = "apollo_live_key_value"
+	const trailsKey = "securitytrails_key_value"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte("invalid " + r.Header.Get("X-Api-Key") + " " + r.Header.Get("APIKEY")))
+	}))
+	defer server.Close()
+
+	c := client.NewNoRetry()
+	_, err := c.GetWithHeaders(context.Background(), server.URL, map[string]string{
+		"X-Api-Key": apolloKey,
+		"APIKEY":    trailsKey,
+	})
+
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), apolloKey)
+	assert.NotContains(t, err.Error(), trailsKey)
+	assert.Contains(t, err.Error(), "REDACTED")
+}
+
 func TestClient_Get_RateLimitErrorOmitsBody(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusTooManyRequests)

@@ -178,13 +178,23 @@ func redactSnippet(snippet, rawURL string, headers http.Header) string {
 			snippet = replaceSecret(snippet, q.Get(key))
 		}
 	}
-	if auth := headers.Get("Authorization"); auth != "" {
-		snippet = replaceSecret(snippet, auth)
-		if rest, ok := strings.CutPrefix(auth, "Bearer "); ok {
-			snippet = replaceSecret(snippet, rest)
+	for name, values := range headers {
+		if !credentialHeader(name) {
+			continue
+		}
+		for _, value := range values {
+			snippet = replaceSecret(snippet, value)
+			if rest, ok := strings.CutPrefix(value, "Bearer "); ok {
+				snippet = replaceSecret(snippet, rest)
+			}
 		}
 	}
 	return snippet
+}
+
+func credentialHeader(name string) bool {
+	lower := strings.ToLower(name)
+	return strings.Contains(lower, "key") || strings.Contains(lower, "token") || strings.Contains(lower, "auth")
 }
 
 func replaceSecret(snippet, secret string) string {
