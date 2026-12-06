@@ -236,6 +236,26 @@ func TestClient_Get_RedactsBareBearerTokenEchoedIn422Body(t *testing.T) {
 	assert.Contains(t, err.Error(), "REDACTED")
 }
 
+func TestClient_Get_RedactsSecretThatStraddlesSnippetLimit(t *testing.T) {
+	const token = "censys_pat_boundary_secret_value_123456"
+	padding := strings.Repeat("x", 500)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_, _ = w.Write([]byte(padding + token))
+	}))
+	defer server.Close()
+
+	c := client.NewNoRetry()
+	_, err := c.GetWithHeaders(context.Background(), server.URL, map[string]string{
+		"Authorization": "Bearer " + token,
+	})
+
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), token)
+	assert.NotContains(t, err.Error(), token[:12])
+	assert.Contains(t, err.Error(), "REDACTED")
+}
+
 func TestClient_Get_RedactsPercentEncodedQuerySecretEchoedIn422Body(t *testing.T) {
 	const secret = "abc+123=="
 	const encoded = "abc%2B123%3D%3D"

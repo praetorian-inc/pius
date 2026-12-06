@@ -160,7 +160,9 @@ const errorSnippetLimit = 512
 // copied into the result; header and query secret values are stripped if the
 // server echoes them.
 func readErrorSnippet(body io.Reader, rawURL string, headers http.Header) string {
-	raw, err := io.ReadAll(io.LimitReader(body, errorSnippetLimit))
+	// Read past the logged limit so a secret that starts inside the window is
+	// whole when redaction runs. Truncate only after replacement.
+	raw, err := io.ReadAll(io.LimitReader(body, int64(errorSnippetLimit+secretSlack(rawURL, headers))))
 	if err != nil {
 		return ""
 	}
@@ -168,7 +170,40 @@ func readErrorSnippet(body io.Reader, rawURL string, headers http.Header) string
 	if snippet == "" {
 		return ""
 	}
-	return redactSnippet(snippet, rawURL, headers)
+	snippet = redactSnippet(snippet, rawURL, headers)
+	if len(snippet) > errorSnippetLimit {
+		snippet = snippet[:errorSnippetLimit]
+	}
+	return strings.TrimSpace(snippet)
+}
+
+func secretSlack(rawURL string, headers http.Header) int {
+	max := 0
+	consider := func(value string) {
+		if len(value) > max {
+			max = len(value)
+		}
+	}
+	if parsed, err := url.Parse(rawURL); err == nil {
+		q := parsed.Query()
+		for _, key := range []string{"key", "apikey", "api_key", "token", "access_token"} {
+			value := q.Get(key)
+			consider(value)
+			consider(url.QueryEscape(value))
+		}
+	}
+	for name, values := range headers {
+		if !credentialHeader(name) {
+			continue
+		}
+		for _, value := range values {
+			consider(value)
+			if rest, ok := strings.CutPrefix(value, "Bearer "); ok {
+				consider(rest)
+			}
+		}
+	}
+	return max
 }
 
 func redactSnippet(snippet, rawURL string, headers http.Header) string {
