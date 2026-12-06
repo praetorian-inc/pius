@@ -107,8 +107,8 @@ func TestClient_Get_SanitizesMultipleKeyFormats(t *testing.T) {
 	defer server.Close()
 
 	tests := []struct {
-		name      string
-		queryParam string
+		name        string
+		queryParam  string
 		secretValue string
 	}{
 		{"key param", "key", "SHODAN_KEY"},
@@ -151,4 +151,85 @@ func TestClient_Get_PreservesNonSensitiveURLs(t *testing.T) {
 	assert.Contains(t, err.Error(), "query=test", "non-sensitive params should be preserved")
 	assert.Contains(t, err.Error(), "page=1", "non-sensitive params should be preserved")
 	assert.NotContains(t, err.Error(), "REDACTED", "should not contain REDACTED when no sensitive params")
+}
+
+func TestClient_Get_IncludesCollapsedBodyOn422(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_, _ = w.Write([]byte("{\n  \"detail\":  \"unknown field\",\n  \"errors\": [{\"location\": \"body.query\"}]\n}"))
+	}))
+	defer server.Close()
+
+	c := client.NewNoRetry()
+	_, err := c.Get(context.Background(), server.URL+"/v3/global/search/query")
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unexpected status 422")
+	assert.Contains(t, err.Error(), `{ "detail": "unknown field", "errors": [{"location": "body.query"}] }`)
+	assert.NotContains(t, err.Error(), "\n")
+}
+
+func TestClient_Get_OmitsWhitespaceOnlyBodyOn422(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_, _ = w.Write([]byte(" \n\t "))
+	}))
+	defer server.Close()
+
+	c := client.NewNoRetry()
+	_, err := c.Get(context.Background(), server.URL)
+
+	require.Error(t, err)
+	assert.Equal(t, "unexpected status 422 from "+server.URL, err.Error())
+}
+
+func TestClient_Get_Bounds422BodyAt512Bytes(t *testing.T) {
+	body := strings.Repeat("a", 600)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer server.Close()
+
+	c := client.NewNoRetry()
+	_, err := c.Get(context.Background(), server.URL)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), strings.Repeat("a", 512))
+	assert.NotContains(t, err.Error(), strings.Repeat("a", 513))
+}
+
+func TestClient_Get_RedactsAuthorizationValueEchoedIn422Body(t *testing.T) {
+	const token = "censys_pat_super_secret_value"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_, _ = w.Write([]byte(`{"detail":"bad token ` + r.Header.Get("Authorization") + `"}`))
+	}))
+	defer server.Close()
+
+	c := client.NewNoRetry()
+	_, err := c.GetWithHeaders(context.Background(), server.URL, map[string]string{
+		"Authorization": "Bearer " + token,
+	})
+
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), token)
+	assert.Contains(t, err.Error(), "REDACTED")
+	assert.NotContains(t, err.Error(), "Authorization:")
+}
+
+func TestClient_Get_RateLimitErrorOmitsBody(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"detail":"slow down","secret":"SHOULD_NOT_APPEAR"}`))
+	}))
+	defer server.Close()
+
+	c := client.NewNoRetry()
+	_, err := c.Get(context.Background(), server.URL)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "rate limited")
+	assert.NotContains(t, err.Error(), "SHOULD_NOT_APPEAR")
+	assert.NotContains(t, err.Error(), "slow down")
 }

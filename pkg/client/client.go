@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 )
 
@@ -131,8 +132,12 @@ func (c *Client) do(ctx context.Context, method, url string, body []byte, header
 			continue
 		}
 		if resp.StatusCode != http.StatusOK {
+			snippet := readErrorSnippet(resp.Body, url, headers)
 			_ = resp.Body.Close()
-			return nil, fmt.Errorf("unexpected status %d from %s", resp.StatusCode, sanitizeURL(url))
+			if snippet == "" {
+				return nil, fmt.Errorf("unexpected status %d from %s", resp.StatusCode, sanitizeURL(url))
+			}
+			return nil, fmt.Errorf("unexpected status %d from %s: %s", resp.StatusCode, sanitizeURL(url), snippet)
 		}
 
 		respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize+1))
@@ -146,4 +151,54 @@ func (c *Client) do(ctx context.Context, method, url string, body []byte, header
 		return respBody, nil
 	}
 	return nil, fmt.Errorf("after %d attempts: %w", c.retries, errors.Join(retryErrs...))
+}
+
+const errorSnippetLimit = 512
+
+// readErrorSnippet returns a bounded, whitespace-collapsed piece of a non-200
+// body, or "" when the body is empty or whitespace. Request headers are never
+// copied into the result; header and query secret values are stripped if the
+// server echoes them.
+func readErrorSnippet(body io.Reader, rawURL string, headers map[string]string) string {
+	raw, err := io.ReadAll(io.LimitReader(body, errorSnippetLimit))
+	if err != nil {
+		return ""
+	}
+	snippet := strings.Join(strings.Fields(string(raw)), " ")
+	if snippet == "" {
+		return ""
+	}
+	return redactSnippet(snippet, rawURL, headers)
+}
+
+func redactSnippet(snippet, rawURL string, headers map[string]string) string {
+	if parsed, err := url.Parse(rawURL); err == nil {
+		q := parsed.Query()
+		for _, key := range []string{"key", "apikey", "api_key", "token", "access_token"} {
+			snippet = replaceSecret(snippet, q.Get(key))
+		}
+	}
+	if auth := headerValue(headers, "Authorization"); auth != "" {
+		snippet = replaceSecret(snippet, auth)
+		if rest, ok := strings.CutPrefix(auth, "Bearer "); ok {
+			snippet = replaceSecret(snippet, rest)
+		}
+	}
+	return snippet
+}
+
+func headerValue(headers map[string]string, name string) string {
+	for k, v := range headers {
+		if strings.EqualFold(k, name) {
+			return v
+		}
+	}
+	return ""
+}
+
+func replaceSecret(snippet, secret string) string {
+	if len(secret) < 8 {
+		return snippet
+	}
+	return strings.ReplaceAll(snippet, secret, "REDACTED")
 }
