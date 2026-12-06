@@ -139,6 +139,13 @@ func normalizeOrgTokens(s string) []string {
 	return kept
 }
 
+// BrandTokens returns the legal-suffix-stripped tokens of an organization name,
+// lowercased and in order. "Acme LLC" is ["acme"]. Dotted abbreviations such
+// as "N.V." are not collapsed here; callers that need that do it before calling.
+func BrandTokens(s string) []string {
+	return normalizeOrgTokens(s)
+}
+
 func RootDomain(hostname string) string {
 	hostname = strings.TrimSpace(hostname)
 	if hostname == "" {

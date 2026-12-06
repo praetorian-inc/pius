@@ -661,3 +661,220 @@ func TestGLEIFPlugin_Run_SiblingDiscovery_UltimateParent(t *testing.T) {
 	assert.NotContains(t, corporateParents, "Acme Holdings")
 	assert.NotContains(t, corporateParents, "Global Corp")
 }
+
+func gleifSearchResp(total int, records ...leiRecord) []byte {
+	last := 1
+	if total == 0 {
+		last = 0
+	}
+	return gleifChildrenResp(1, last, records...)
+}
+
+func TestGLEIFPlugin_Run_EmitsInternationalBranchOfDiscoveredChild(t *testing.T) {
+	primary := makeLEI("LEI001", "QIAGEN N.V.", "NL", false)
+	child := makeLEI("LEI010", "Qiagen AB", "SE", true)
+	branch := makeLEI("LEI020", "Qiagen Finland, filial av Qiagen AB", "SE", false)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/fuzzycompletions"):
+			_, _ = w.Write(gleifFuzzyResp("LEI001"))
+		case r.URL.Path == "/lei-records/LEI001":
+			_, _ = w.Write(gleifRecordResp(primary))
+		case r.URL.Path == "/lei-records/LEI001/direct-children":
+			_, _ = w.Write(gleifChildrenResp(1, 1, child))
+		case r.URL.Path == "/lei-records/LEI010/branches":
+			_, _ = w.Write(gleifChildrenResp(1, 1, branch))
+		case strings.HasSuffix(r.URL.Path, "/branches"):
+			_, _ = w.Write(gleifChildrenResp(1, 1))
+		case r.URL.Path == "/lei-records" && r.URL.Query().Get("filter[entity.legalName]") != "":
+			_, _ = w.Write(gleifSearchResp(1, primary))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := newGLEIFPlugin(srv.URL)
+	findings, err := p.Run(context.Background(), plugins.Input{OrgName: "QIAGEN N.V."})
+	require.NoError(t, err)
+
+	var got *plugins.Finding
+	for i := range findings {
+		if findings[i].Value == branch.Attributes.Entity.LegalName.Name {
+			got = &findings[i]
+		}
+	}
+	require.NotNil(t, got)
+	assert.Equal(t, "Qiagen AB", got.Data["corporate_parent"])
+	assert.Equal(t, plugins.ConfidenceHigh, plugins.TotalConfidence(*got))
+	assert.False(t, plugins.NeedsReview(*got))
+	require.Len(t, got.Confidences, 2)
+	assert.Contains(t, got.Confidences[1].Justification, "international branch of \"Qiagen AB\"")
+}
+
+func TestGLEIFPlugin_Run_EmitsResidualBrandMatchAndSkipsFundAndLinked(t *testing.T) {
+	primary := makeLEI("LEI001", "QIAGEN N.V.", "NL", false)
+	child := makeLEI("LEI010", "Qiagen AB", "SE", true)
+	residual := makeLEI("LEI030", "QIAGEN DEUTSCHLAND HOLDING GMBH", "DE", false)
+	residual.Relationships.DirectParent.Links = map[string]string{}
+	fund := makeLEI("LEI040", "QIAGEN POLAND INVEST FUND", "PL", false)
+	fund.Relationships.FundManager.Links = map[string]string{"relationship-record": "https://example.test/fund"}
+	linked := makeLEI("LEI050", "QIAGEN GMBH", "DE", true)
+	midName := makeLEI("LEI060", "Other Holdings QIAGEN", "DE", false)
+
+	var exceptionURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/fuzzycompletions"):
+			_, _ = w.Write(gleifFuzzyResp("LEI001"))
+		case r.URL.Path == "/lei-records/LEI001":
+			_, _ = w.Write(gleifRecordResp(primary))
+		case r.URL.Path == "/lei-records/LEI001/direct-children":
+			_, _ = w.Write(gleifChildrenResp(1, 1, child))
+		case strings.HasSuffix(r.URL.Path, "/branches"):
+			_, _ = w.Write(gleifChildrenResp(1, 1))
+		case r.URL.Path == "/exception":
+			_, _ = w.Write([]byte(`{"data":{"attributes":{"reason":"NON_PUBLIC"}}}`))
+		case r.URL.Path == "/lei-records" && r.URL.Query().Get("filter[entity.legalName]") == "qiagen":
+			residual.Relationships.DirectParent.Links = map[string]string{"reporting-exception": exceptionURL}
+			_, _ = w.Write(gleifSearchResp(4, residual, fund, linked, midName))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	exceptionURL = srv.URL + "/exception"
+
+	p := newGLEIFPlugin(srv.URL)
+	findings, err := p.Run(context.Background(), plugins.Input{OrgName: "QIAGEN N.V."})
+	require.NoError(t, err)
+
+	names := map[string]plugins.Finding{}
+	for _, f := range findings {
+		names[f.Value] = f
+	}
+	got, ok := names["QIAGEN DEUTSCHLAND HOLDING GMBH"]
+	require.True(t, ok)
+	assert.NotContains(t, got.Data, "corporate_parent")
+	assert.True(t, plugins.NeedsReview(got))
+	assert.Less(t, plugins.TotalConfidence(got), 45)
+	assert.Equal(t, 35, plugins.TotalConfidence(got))
+	require.Len(t, got.Confidences, 2)
+	assert.Equal(t, 20, got.Confidences[1].Score)
+	assert.Contains(t, got.Confidences[1].Justification, "no filed parent, head-office, or fund-manager")
+	assert.Contains(t, got.Confidences[1].Justification, "NON_PUBLIC")
+	assert.NotContains(t, names, "QIAGEN POLAND INVEST FUND")
+	assert.NotContains(t, names, "Other Holdings QIAGEN")
+	assert.NotContains(t, names, "QIAGEN GMBH")
+}
+
+func TestGLEIFPlugin_Run_SkipsNameExpansionAboveContainsCap(t *testing.T) {
+	primary := makeLEI("LEI001", "QIAGEN N.V.", "NL", false)
+	child := makeLEI("LEI010", "Qiagen AB", "SE", true)
+	residual := makeLEI("LEI030", "QIAGEN DEUTSCHLAND HOLDING GMBH", "DE", false)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/fuzzycompletions"):
+			_, _ = w.Write(gleifFuzzyResp("LEI001"))
+		case r.URL.Path == "/lei-records/LEI001":
+			_, _ = w.Write(gleifRecordResp(primary))
+		case r.URL.Path == "/lei-records/LEI001/direct-children":
+			_, _ = w.Write(gleifChildrenResp(1, 1, child))
+		case strings.HasSuffix(r.URL.Path, "/branches"):
+			_, _ = w.Write(gleifChildrenResp(1, 1))
+		case r.URL.Path == "/lei-records":
+			resp := leiChildrenResponse{
+				Data: []leiRecord{residual},
+				Meta: leiMeta{Pagination: leiPagination{CurrentPage: 1, LastPage: 2, Total: 51}},
+			}
+			b, _ := json.Marshal(resp)
+			_, _ = w.Write(b)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := newGLEIFPlugin(srv.URL)
+	findings, err := p.Run(context.Background(), plugins.Input{OrgName: "QIAGEN N.V."})
+	require.NoError(t, err)
+	for _, f := range findings {
+		assert.NotEqual(t, "QIAGEN DEUTSCHLAND HOLDING GMBH", f.Value)
+	}
+	assert.Contains(t, gleifFindingValues(findings), "Qiagen AB")
+}
+
+func TestGLEIFPlugin_Run_SkipsShortBrandAndKeepsHierarchyOnSearchError(t *testing.T) {
+	primary := makeLEI("LEI001", "IBM Corp", "US", false)
+	child := makeLEI("LEI010", "IBM Child", "US", true)
+	searched := false
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/fuzzycompletions"):
+			_, _ = w.Write(gleifFuzzyResp("LEI001"))
+		case r.URL.Path == "/lei-records/LEI001":
+			_, _ = w.Write(gleifRecordResp(primary))
+		case r.URL.Path == "/lei-records/LEI001/direct-children":
+			_, _ = w.Write(gleifChildrenResp(1, 1, child))
+		case strings.HasSuffix(r.URL.Path, "/branches"):
+			_, _ = w.Write(gleifChildrenResp(1, 1))
+		case r.URL.Path == "/lei-records":
+			searched = true
+			http.Error(w, "nope", http.StatusInternalServerError)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := &GLEIFPlugin{client: client.NewNoRetry(), baseURL: srv.URL}
+	findings, err := p.Run(context.Background(), plugins.Input{OrgName: "IBM Corp"})
+	require.NoError(t, err)
+	assert.False(t, searched)
+	assert.Contains(t, gleifFindingValues(findings), "IBM Child")
+}
+
+func TestGLEIFPlugin_Run_SearchHTTPErrorKeepsHierarchy(t *testing.T) {
+	primary := makeLEI("LEI001", "QIAGEN N.V.", "NL", false)
+	child := makeLEI("LEI010", "Qiagen AB", "SE", true)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/fuzzycompletions"):
+			_, _ = w.Write(gleifFuzzyResp("LEI001"))
+		case r.URL.Path == "/lei-records/LEI001":
+			_, _ = w.Write(gleifRecordResp(primary))
+		case r.URL.Path == "/lei-records/LEI001/direct-children":
+			_, _ = w.Write(gleifChildrenResp(1, 1, child))
+		case strings.HasSuffix(r.URL.Path, "/branches"):
+			_, _ = w.Write(gleifChildrenResp(1, 1))
+		case r.URL.Path == "/lei-records":
+			http.Error(w, "nope", http.StatusInternalServerError)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := &GLEIFPlugin{client: client.NewNoRetry(), baseURL: srv.URL}
+	findings, err := p.Run(context.Background(), plugins.Input{OrgName: "QIAGEN N.V."})
+	require.NoError(t, err)
+	assert.Contains(t, gleifFindingValues(findings), "Qiagen AB")
+	assert.Contains(t, gleifFindingValues(findings), "QIAGEN N.V.")
+}
+
+func gleifFindingValues(findings []plugins.Finding) []string {
+	values := make([]string, len(findings))
+	for i, f := range findings {
+		values[i] = f.Value
+	}
+	return values
+}

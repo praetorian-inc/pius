@@ -108,6 +108,7 @@ func TestOrgSimilarity(t *testing.T) {
 	// scoring 1.0 — NOT containment cases. See below for those.
 	assert.InDelta(t, 1.0, OrgSimilarity("Acme Corporation", "Acme Corp"), 0.01)
 	assert.InDelta(t, 1.0, OrgSimilarity("Acme LLC", "Acme"), 0.01)
+	assert.Equal(t, []string{"acme"}, BrandTokens("Acme LLC"))
 	assert.InDelta(t, 0.0, OrgSimilarity("Alpha", "Beta"), 0.01)
 	assert.InDelta(t, 0.0, OrgSimilarity("", "Alpha"), 0.01)
 
