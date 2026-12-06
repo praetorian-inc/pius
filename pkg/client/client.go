@@ -132,7 +132,7 @@ func (c *Client) do(ctx context.Context, method, url string, body []byte, header
 			continue
 		}
 		if resp.StatusCode != http.StatusOK {
-			snippet := readErrorSnippet(resp.Body, url, headers)
+			snippet := readErrorSnippet(resp.Body, url, req.Header)
 			_ = resp.Body.Close()
 			if snippet == "" {
 				return nil, fmt.Errorf("unexpected status %d from %s", resp.StatusCode, sanitizeURL(url))
@@ -159,7 +159,7 @@ const errorSnippetLimit = 512
 // body, or "" when the body is empty or whitespace. Request headers are never
 // copied into the result; header and query secret values are stripped if the
 // server echoes them.
-func readErrorSnippet(body io.Reader, rawURL string, headers map[string]string) string {
+func readErrorSnippet(body io.Reader, rawURL string, headers http.Header) string {
 	raw, err := io.ReadAll(io.LimitReader(body, errorSnippetLimit))
 	if err != nil {
 		return ""
@@ -171,29 +171,20 @@ func readErrorSnippet(body io.Reader, rawURL string, headers map[string]string) 
 	return redactSnippet(snippet, rawURL, headers)
 }
 
-func redactSnippet(snippet, rawURL string, headers map[string]string) string {
+func redactSnippet(snippet, rawURL string, headers http.Header) string {
 	if parsed, err := url.Parse(rawURL); err == nil {
 		q := parsed.Query()
 		for _, key := range []string{"key", "apikey", "api_key", "token", "access_token"} {
 			snippet = replaceSecret(snippet, q.Get(key))
 		}
 	}
-	if auth := headerValue(headers, "Authorization"); auth != "" {
+	if auth := headers.Get("Authorization"); auth != "" {
 		snippet = replaceSecret(snippet, auth)
 		if rest, ok := strings.CutPrefix(auth, "Bearer "); ok {
 			snippet = replaceSecret(snippet, rest)
 		}
 	}
 	return snippet
-}
-
-func headerValue(headers map[string]string, name string) string {
-	for k, v := range headers {
-		if strings.EqualFold(k, name) {
-			return v
-		}
-	}
-	return ""
 }
 
 func replaceSecret(snippet, secret string) string {
