@@ -20,6 +20,10 @@ const (
 	userAgent       = "pius/1.0 (github.com/praetorian-inc/pius)"
 )
 
+// sensitiveQueryKeys are query parameters whose values are credentials.
+// URL sanitization and 4xx body redaction must use the same set.
+var sensitiveQueryKeys = []string{"key", "apikey", "api_key", "token", "access_token"}
+
 // Client is a shared HTTP client with retry logic.
 type Client struct {
 	http    *http.Client
@@ -56,7 +60,7 @@ func sanitizeURL(rawURL string) string {
 	}
 	q := parsed.Query()
 	redacted := false
-	for _, key := range []string{"key", "apikey", "api_key", "token", "access_token"} {
+	for _, key := range sensitiveQueryKeys {
 		if q.Has(key) {
 			q.Set(key, "REDACTED")
 			redacted = true
@@ -186,7 +190,7 @@ func secretSlack(rawURL string, headers http.Header) int {
 	}
 	if parsed, err := url.Parse(rawURL); err == nil {
 		q := parsed.Query()
-		for _, key := range []string{"key", "apikey", "api_key", "token", "access_token"} {
+		for _, key := range sensitiveQueryKeys {
 			value := q.Get(key)
 			consider(value)
 			consider(url.QueryEscape(value))
@@ -209,7 +213,7 @@ func secretSlack(rawURL string, headers http.Header) int {
 func redactSnippet(snippet, rawURL string, headers http.Header) string {
 	if parsed, err := url.Parse(rawURL); err == nil {
 		q := parsed.Query()
-		for _, key := range []string{"key", "apikey", "api_key", "token", "access_token"} {
+		for _, key := range sensitiveQueryKeys {
 			snippet = replaceQuerySecret(snippet, q.Get(key))
 		}
 	}
