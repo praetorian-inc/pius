@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/praetorian-inc/pius/pkg/client"
 	"github.com/stretchr/testify/assert"
@@ -310,4 +311,442 @@ func TestClient_Get_RateLimitErrorOmitsBody(t *testing.T) {
 	assert.Contains(t, err.Error(), "rate limited")
 	assert.NotContains(t, err.Error(), "SHOULD_NOT_APPEAR")
 	assert.NotContains(t, err.Error(), "slow down")
+}
+
+func do422Get(t *testing.T, query string, headers map[string]string, bodyFn func(r *http.Request) string) (string, string) {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_, _ = w.Write([]byte(bodyFn(r)))
+	}))
+	defer server.Close()
+
+	c := client.NewNoRetry()
+	targetURL := server.URL + query
+	var err error
+	if headers != nil {
+		_, err = c.GetWithHeaders(context.Background(), targetURL, headers)
+	} else {
+		_, err = c.Get(context.Background(), targetURL)
+	}
+	require.Error(t, err)
+	return err.Error(), server.URL
+}
+
+func TestClient_Get_RedactsBoundaryCutSecretAfterWhitespaceCollapse(t *testing.T) {
+	const token = "censys_pat_boundary_secret_value_0123456" // 40 bytes
+	authHeaders := map[string]string{"Authorization": "Bearer " + token}
+
+	// 20 * 15 = 300 raw bytes of indented JSON, padded with spaces so token starts
+	// 20 bytes before 4096 + len("Bearer "+token) and is cut mid-value at the read cap.
+	indented4096 := strings.Repeat("    {\"a\":\"b\"},\n", 20)
+	prefixLen4096 := 4096 + len("Bearer "+token) - 20
+	spaces4096 := strings.Repeat(" ", prefixLen4096-len(indented4096)-len("err: "))
+
+	t.Run("indented_json_at_512_plus_slack_boundary", func(t *testing.T) {
+		// 36 * 15 = 540 raw bytes (395 collapsed); cut mid-token at 512 + 47 = 559.
+		body := strings.Repeat("    {\"a\":\"b\"},\n", 36) + token + " tail"
+		errMsg, _ := do422Get(t, "", authHeaders, func(_ *http.Request) string { return body })
+
+		assert.NotContains(t, errMsg, token)
+		assert.NotContains(t, errMsg, token[:8])
+		assert.Contains(t, errMsg, "REDACTED")
+	})
+
+	t.Run("indented_json_and_spaces_at_4096_plus_slack_boundary", func(t *testing.T) {
+		body := indented4096 + spaces4096 + "err: " + token + strings.Repeat("z", 100)
+		errMsg, _ := do422Get(t, "", authHeaders, func(_ *http.Request) string { return body })
+
+		assert.NotContains(t, errMsg, token)
+		assert.NotContains(t, errMsg, token[:8])
+	})
+
+	t.Run("short_collapsed_buffer_under_truncation_fails_closed", func(t *testing.T) {
+		body := strings.Repeat(" ", 4135) + token + strings.Repeat("z", 100)
+		errMsg, serverURL := do422Get(t, "", authHeaders, func(_ *http.Request) string { return body })
+
+		assert.Equal(t, "unexpected status 422 from "+serverURL, errMsg)
+	})
+
+	t.Run("short_non_truncated_body_preserved", func(t *testing.T) {
+		errMsg, _ := do422Get(t, "", authHeaders, func(_ *http.Request) string { return "short err" })
+
+		assert.Contains(t, errMsg, "short err")
+		assert.NotContains(t, errMsg, token)
+	})
+}
+
+func TestClient_Get_RedactsBoundaryCutSecretAfterRepeatedEchoShrinkage(t *testing.T) {
+	t.Run("512_plus_slack_boundary", func(t *testing.T) {
+		const token = "censys_pat_boundary_secret_value_0123456" // 40 bytes
+		// Two full echoes (40B -> 8B each) shrink by 64B, pulling the 3rd echo
+		// (started at byte 540, cut at 512+47=559) inside the 512B snippet.
+		body := token + " " + token + " " + strings.Repeat("x", 458) + token + " tail"
+		headers := map[string]string{"Authorization": "Bearer " + token}
+		errMsg, _ := do422Get(t, "", headers, func(_ *http.Request) string { return body })
+
+		assert.NotContains(t, errMsg, token)
+		assert.NotContains(t, errMsg, token[:8])
+		assert.Contains(t, errMsg, "REDACTED")
+	})
+
+	t.Run("4096_plus_slack_boundary", func(t *testing.T) {
+		// 100-byte token: 41 echoes (4141 raw bytes) shrink to 41*9 = 369 bytes (<512),
+		// pulling the 42nd boundary-cut echo (offset 4156, cut at 4096+107=4203) inside 512B.
+		const token = "censys_pat_shrinkage_boundary_secret_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde"
+		body := strings.Repeat(token+" ", 41) + strings.Repeat("x", 15) + token + strings.Repeat("z", 100)
+		headers := map[string]string{"Authorization": "Bearer " + token}
+		errMsg, _ := do422Get(t, "", headers, func(_ *http.Request) string { return body })
+
+		assert.NotContains(t, errMsg, token)
+		assert.NotContains(t, errMsg, token[:8])
+		assert.Contains(t, errMsg, "REDACTED")
+	})
+}
+
+func TestClient_Get_RedactsPercent20EncodedQuerySecret(t *testing.T) {
+	tests := []struct {
+		name        string
+		query       string
+		bodyFn      func(r *http.Request) string
+		excludes    []string
+		snippetOnly bool // sanitizeURL leaves raw unparsed queries intact; verify body snippet redaction
+	}{
+		{
+			name:     "plus_query_echoed_as_percent20",
+			query:    "?key=my+secret+token",
+			bodyFn:   func(_ *http.Request) string { return "bad my%20secret%20token" },
+			excludes: []string{"my%20secret%20token", "my secret token", "my+secret+token"},
+		},
+		{
+			name:     "percent20_query_echoed_verbatim",
+			query:    "?key=my%20secret%20token",
+			bodyFn:   func(r *http.Request) string { return "bad query " + r.URL.RawQuery },
+			excludes: []string{"my%20secret%20token", "my secret token", "my+secret+token"},
+		},
+		{
+			name:     "lowercase_percent_encoded_hex",
+			query:    "?key=abc%2b123%3d%3d&query=test",
+			bodyFn:   func(r *http.Request) string { return "bad query " + r.URL.RawQuery },
+			excludes: []string{"abc%2b123%3d%3d", "abc+123=="},
+		},
+		{
+			name:        "raw_unescaped_semicolon_and_invalid_percent",
+			query:       "?apikey=secret;val%ZZ1234",
+			bodyFn:      func(_ *http.Request) string { return "bad key: secret;val%ZZ1234" },
+			excludes:    []string{"secret;val%ZZ1234"},
+			snippetOnly: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			errMsg, serverURL := do422Get(t, tc.query, nil, tc.bodyFn)
+			target := errMsg
+			if tc.snippetOnly {
+				var ok bool
+				target, ok = strings.CutPrefix(errMsg, "unexpected status 422 from "+serverURL+tc.query+": ")
+				require.True(t, ok, "expected body snippet after URL in %q", errMsg)
+			}
+
+			for _, leaked := range tc.excludes {
+				assert.NotContains(t, target, leaked)
+			}
+			assert.Contains(t, target, "REDACTED")
+		})
+	}
+}
+
+func TestClient_Get_RedactsRepeatedSensitiveQueryKeys(t *testing.T) {
+	tests := []struct {
+		name        string
+		query       string
+		body        string
+		excludes    []string
+		snippetOnly bool // sanitizeURL is case-sensitive per sanitize_test.go; verify body snippet redaction
+	}{
+		{
+			name:     "repeated_key_echoes_both",
+			query:    "?key=FIRST_SECRET_VAL&key=SECOND_SECRET_VAL",
+			body:     "bad keys: FIRST_SECRET_VAL and SECOND_SECRET_VAL",
+			excludes: []string{"FIRST_SECRET_VAL", "SECOND_SECRET_VAL"},
+		},
+		{
+			name:     "empty_first_key_with_non_empty_second",
+			query:    "?key=&key=SECOND_SECRET_VAL",
+			body:     "bad key: SECOND_SECRET_VAL",
+			excludes: []string{"SECOND_SECRET_VAL"},
+		},
+		{
+			name:        "uppercase_query_key",
+			query:       "?KEY=UPPER_SECRET_VALUE",
+			body:        "bad key: UPPER_SECRET_VALUE",
+			excludes:    []string{"UPPER_SECRET_VALUE"},
+			snippetOnly: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			errMsg, serverURL := do422Get(t, tc.query, nil, func(_ *http.Request) string { return tc.body })
+			target := errMsg
+			if tc.snippetOnly {
+				var ok bool
+				target, ok = strings.CutPrefix(errMsg, "unexpected status 422 from "+serverURL+tc.query+": ")
+				require.True(t, ok, "expected body snippet after URL in %q", errMsg)
+			}
+
+			for _, leaked := range tc.excludes {
+				assert.NotContains(t, target, leaked)
+			}
+			assert.Contains(t, target, "REDACTED")
+		})
+	}
+}
+
+func TestClient_Get_RedactsOverlappingAndSelfOverlappingSecrets(t *testing.T) {
+	tests := []struct {
+		name     string
+		query    string
+		headers  map[string]string
+		body     string
+		excludes []string
+	}{
+		{
+			name: "cross_secret_overlap",
+			headers: map[string]string{
+				"X-Api-Key":    "AAAABBBB11",
+				"X-Auth-Token": "BBBB11CCCC22",
+			},
+			body:     "bad creds: AAAABBBB11CCCC22",
+			excludes: []string{"AAAABBBB11", "BBBB11CCCC22", "AAAA", "CCCC22"},
+		},
+		{
+			name: "self_overlap",
+			headers: map[string]string{
+				"X-Api-Key": "ababababab",
+			},
+			body:     "bad key: ababababababab",
+			excludes: []string{"abab"},
+		},
+		{
+			name:     "whitespace_containing_secret_echoed_with_extra_whitespace",
+			query:    "?key=my++secret++key",
+			body:     "bad key: my  secret  key",
+			excludes: []string{"my secret key", "my  secret  key", "my++secret++key"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			errMsg, _ := do422Get(t, tc.query, tc.headers, func(_ *http.Request) string { return tc.body })
+
+			for _, leaked := range tc.excludes {
+				assert.NotContains(t, errMsg, leaked)
+			}
+			assert.Contains(t, errMsg, "REDACTED")
+		})
+	}
+}
+
+func TestClient_Get_RedactsCaseInsensitiveAuthSchemes(t *testing.T) {
+	tests := []struct {
+		name       string
+		authHeader string
+		bareSecret string
+	}{
+		{
+			name:       "lowercase_bearer",
+			authHeader: "bearer secret_token_value_1",
+			bareSecret: "secret_token_value_1",
+		},
+		{
+			name:       "uppercase_bearer",
+			authHeader: "BEARER secret_token_value_2",
+			bareSecret: "secret_token_value_2",
+		},
+		{
+			name:       "bearer_multiple_spaces",
+			authHeader: "Bearer   secret_token_value_3",
+			bareSecret: "secret_token_value_3",
+		},
+		{
+			name:       "token_scheme",
+			authHeader: "Token ghp_secret_token_value_4",
+			bareSecret: "ghp_secret_token_value_4",
+		},
+		{
+			name:       "basic_scheme",
+			authHeader: "Basic dXNlcjpzZWNyZXRwYXNz",
+			bareSecret: "dXNlcjpzZWNyZXRwYXNz",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			headers := map[string]string{"Authorization": tc.authHeader}
+			errMsg, _ := do422Get(t, "", headers, func(_ *http.Request) string {
+				return "bad credential: " + tc.bareSecret
+			})
+
+			assert.NotContains(t, errMsg, tc.bareSecret)
+			assert.Contains(t, errMsg, "REDACTED")
+		})
+	}
+}
+
+func TestClient_Get_TruncatesAtUTF8RuneBoundary(t *testing.T) {
+	tests := []struct {
+		name       string
+		body       string
+		contains   string
+		notContain string
+	}{
+		{
+			name:       "2_byte_rune_straddling_512",
+			body:       strings.Repeat("a", 511) + "é" + "tail",
+			notContain: "tail",
+		},
+		{
+			name:       "4_byte_rune_straddling_512",
+			body:       strings.Repeat("a", 510) + "🔑" + "tail",
+			notContain: "tail",
+		},
+		{
+			name:     "3_byte_rune_straddling_4096_read_limit",
+			body:     strings.Repeat(" ", 4090) + "okaaa—" + strings.Repeat("z", 100),
+			contains: "okaaa",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			errMsg, _ := do422Get(t, "", nil, func(_ *http.Request) string { return tc.body })
+
+			assert.True(t, utf8.ValidString(errMsg), "error message must be valid UTF-8")
+			if tc.contains != "" {
+				assert.Contains(t, errMsg, tc.contains)
+			}
+			if tc.notContain != "" {
+				assert.NotContains(t, errMsg, tc.notContain)
+			}
+		})
+	}
+}
+
+func TestClient_Get_RedactsCookieHeaderSecrets(t *testing.T) {
+	tests := []struct {
+		name     string
+		cookie   string
+		body     string
+		excludes []string
+		contains []string
+	}{
+		{
+			name:     "single_cookie_bare_value",
+			cookie:   "session=super_secret_session_id_12345",
+			body:     "invalid session super_secret_session_id_12345",
+			excludes: []string{"super_secret_session_id_12345"},
+			contains: []string{"REDACTED"},
+		},
+		{
+			name:     "multi_cookie_redacts_secret_preserves_short_non_secret",
+			cookie:   "theme=dark; sid=my_secret_cookie_12345; lang=en",
+			body:     "theme=dark bad sid=my_secret_cookie_12345 and my_secret_cookie_12345",
+			excludes: []string{"my_secret_cookie_12345", "sid=my_secret_cookie_12345"},
+			contains: []string{"REDACTED", "theme=dark"},
+		},
+		{
+			name:     "quoted_cookie_value",
+			cookie:   `sid="quoted_secret_cookie_123"`,
+			body:     "rejected quoted_secret_cookie_123",
+			excludes: []string{"quoted_secret_cookie_123"},
+			contains: []string{"REDACTED"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			headers := map[string]string{"Cookie": tc.cookie}
+			errMsg, _ := do422Get(t, "", headers, func(_ *http.Request) string { return tc.body })
+
+			for _, leaked := range tc.excludes {
+				assert.NotContains(t, errMsg, leaked)
+			}
+			for _, want := range tc.contains {
+				assert.Contains(t, errMsg, want)
+			}
+		})
+	}
+}
+
+func TestClient_Get_FailsClosedOnOversizedSecretExceedingReadCap(t *testing.T) {
+	bigToken := "oversized_secret_" + strings.Repeat("a", 70*1024)
+	headers := map[string]string{"Authorization": "Bearer " + bigToken}
+
+	t.Run("truncated_body_with_oversized_secret_fails_closed", func(t *testing.T) {
+		body := strings.Repeat("x", 100) + bigToken[:1024] + strings.Repeat("y", 128*1024)
+		errMsg, serverURL := do422Get(t, "", headers, func(_ *http.Request) string { return body })
+
+		assert.Equal(t, "unexpected status 422 from "+serverURL, errMsg)
+		assert.NotContains(t, errMsg, bigToken[:32])
+	})
+
+	t.Run("short_non_truncated_body_with_oversized_secret_preserved", func(t *testing.T) {
+		errMsg, _ := do422Get(t, "", headers, func(_ *http.Request) string { return "short err" })
+
+		assert.Contains(t, errMsg, "short err")
+		assert.NotContains(t, errMsg, bigToken[:32])
+	})
+}
+
+func TestClient_Get_RedactsBoundaryCutPercent20QuerySecret(t *testing.T) {
+	const percent20Secret = "my%20secret%20token%20value" // 27 bytes (6 bytes longer than + form)
+	indented := strings.Repeat("    {\"a\":\"b\"},\n", 20)
+	// Start 24 bytes before 4096 + 27 so 24 bytes of the %20 form lie inside readLimit
+	// (more than the 21-byte '+' form) and 3 bytes are cut off.
+	prefixLen := 4096 + len(percent20Secret) - 24
+	spaces := strings.Repeat(" ", prefixLen-len(indented)-len("err: "))
+	body := indented + spaces + "err: " + percent20Secret + strings.Repeat("z", 100)
+
+	errMsg, _ := do422Get(t, "?key=my+secret+token+value", nil, func(_ *http.Request) string { return body })
+
+	assert.NotContains(t, errMsg, "my%20secret")
+	assert.NotContains(t, errMsg, "my%20")
+	assert.NotContains(t, errMsg, "my secret")
+	assert.NotContains(t, errMsg, "my+secret")
+}
+
+func TestClient_Get_RedactsSafeEndStraddlingAndNestedSecrets(t *testing.T) {
+	t.Run("secret_straddling_safe_end_under_truncation", func(t *testing.T) {
+		const token = "secret_straddling_safe_end_value" // 32 bytes
+		// readLimit = 4096 + 32 = 4128. Collapsed length = 7 + 50 + 32 + 4 = 93,
+		// so safeEnd = 93 - 32 = 61 and token sits at [57, 89) (safeEnd-4 .. safeEnd+28).
+		nonSpace := "prefix_" + strings.Repeat("a", 50) + token + "TAIL"
+		leadingSpaces := strings.Repeat(" ", (4096+len(token))-len(nonSpace))
+		body := leadingSpaces + nonSpace + strings.Repeat("z", 100)
+
+		headers := map[string]string{"X-Api-Key": token}
+		errMsg, _ := do422Get(t, "", headers, func(_ *http.Request) string { return body })
+
+		assert.Contains(t, errMsg, "prefix_")
+		assert.Contains(t, errMsg, "REDACTED")
+		assert.NotContains(t, errMsg, token)
+		assert.NotContains(t, errMsg, token[:8])
+		assert.NotContains(t, errMsg, "TAIL")
+	})
+
+	t.Run("nested_secret_substring_of_longer_secret", func(t *testing.T) {
+		headers := map[string]string{
+			"X-Api-Key-Id": "12345678",
+			"X-Api-Key":    "12345678:SUPER_SECRET_PASSWORD",
+		}
+		errMsg, _ := do422Get(t, "", headers, func(_ *http.Request) string {
+			return "bad creds: 12345678:SUPER_SECRET_PASSWORD"
+		})
+
+		assert.NotContains(t, errMsg, "12345678")
+		assert.NotContains(t, errMsg, "SUPER_SECRET_PASSWORD")
+		assert.Contains(t, errMsg, "REDACTED")
+	})
 }

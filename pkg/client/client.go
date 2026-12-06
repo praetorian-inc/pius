@@ -2,6 +2,7 @@ package client
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -9,8 +10,10 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -157,96 +160,306 @@ func (c *Client) do(ctx context.Context, method, url string, body []byte, header
 	return nil, fmt.Errorf("after %d attempts: %w", c.retries, errors.Join(retryErrs...))
 }
 
-const errorSnippetLimit = 512
+const (
+	errorSnippetLimit     = 512
+	errorSnippetReadLimit = 4096
+	maxErrorSnippetRead   = 64 << 10 // 64 KiB cap on 4xx body reads
+	minSecretLen          = 8
+)
+
+var credentialHeaderSubstrings = []string{"key", "token", "auth", "secret", "cookie", "pass"}
+
+type span struct {
+	start int
+	end   int
+}
 
 // readErrorSnippet returns a bounded, whitespace-collapsed piece of a non-200
-// body, or "" when the body is empty or whitespace. Request headers are never
-// copied into the result; header and query secret values are stripped if the
-// server echoes them.
+// body, or "" when the body is empty, whitespace, or cannot be safely bounded
+// without risking a truncated-secret leak. Request headers are never copied
+// into the result; header and query secret values are stripped if the server
+// echoes them.
 func readErrorSnippet(body io.Reader, rawURL string, headers http.Header) string {
-	// Read past the logged limit so a secret that starts inside the window is
-	// whole when redaction runs. Truncate only after replacement.
-	raw, err := io.ReadAll(io.LimitReader(body, int64(errorSnippetLimit+secretSlack(rawURL, headers))))
+	secrets := extractSecrets(rawURL, headers)
+	maxSecret := maxSecretLen(secrets)
+
+	readLimit := maxErrorSnippetRead
+	if maxSecret < maxErrorSnippetRead-errorSnippetReadLimit {
+		readLimit = errorSnippetReadLimit + maxSecret
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(body, int64(readLimit)+1))
 	if err != nil {
 		return ""
 	}
-	snippet := strings.Join(strings.Fields(string(raw)), " ")
+	truncated := len(raw) > readLimit
+	if truncated {
+		raw = trimIncompleteTrailingUTF8(raw[:readLimit])
+	}
+
+	collapsed := collapseWhitespace(string(raw))
+	if collapsed == "" {
+		return ""
+	}
+	snippet := redactAndBoundTail(collapsed, secrets, maxSecret, truncated)
 	if snippet == "" {
 		return ""
 	}
-	snippet = redactSnippet(snippet, rawURL, headers)
-	if len(snippet) > errorSnippetLimit {
-		snippet = snippet[:errorSnippetLimit]
-	}
-	return strings.TrimSpace(snippet)
+	return strings.TrimSpace(truncateUTF8(snippet, errorSnippetLimit))
 }
 
-func secretSlack(rawURL string, headers http.Header) int {
-	max := 0
-	consider := func(value string) {
-		if len(value) > max {
-			max = len(value)
+func extractSecrets(rawURL string, headers http.Header) []string {
+	seen := make(map[string]struct{})
+	var secrets []string
+	add := func(raw string) {
+		s := collapseWhitespace(raw)
+		if len(s) < minSecretLen {
+			return
+		}
+		if _, ok := seen[s]; ok {
+			return
+		}
+		seen[s] = struct{}{}
+		secrets = append(secrets, s)
+	}
+
+	extractQuerySecrets(rawURL, add)
+	extractHeaderSecrets(headers, add)
+	return secrets
+}
+
+func extractQuerySecrets(rawURL string, add func(string)) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return
+	}
+	extractParsedQuerySecrets(parsed.Query(), add)
+	extractRawQuerySecrets(parsed.RawQuery, add)
+}
+
+func extractParsedQuerySecrets(q url.Values, add func(string)) {
+	for k, values := range q {
+		if !isSensitiveQueryKey(k) {
+			continue
+		}
+		for _, value := range values {
+			add(value)
+			escaped := url.QueryEscape(value)
+			add(escaped)
+			add(strings.ReplaceAll(escaped, "+", "%20"))
 		}
 	}
-	if parsed, err := url.Parse(rawURL); err == nil {
-		q := parsed.Query()
-		for _, key := range sensitiveQueryKeys {
-			value := q.Get(key)
-			consider(value)
-			consider(url.QueryEscape(value))
+}
+
+func extractRawQuerySecrets(rawQuery string, add func(string)) {
+	if rawQuery == "" {
+		return
+	}
+	for _, pair := range strings.Split(rawQuery, "&") {
+		rawK, rawV, ok := strings.Cut(pair, "=")
+		if !ok {
+			continue
+		}
+		if isRawSensitiveQueryKey(rawK) {
+			add(rawV)
 		}
 	}
+}
+
+func extractHeaderSecrets(headers http.Header, add func(string)) {
 	for name, values := range headers {
 		if !credentialHeader(name) {
 			continue
 		}
+		isCookie := strings.EqualFold(name, "Cookie")
 		for _, value := range values {
-			consider(value)
-			if rest, ok := strings.CutPrefix(value, "Bearer "); ok {
-				consider(rest)
+			if isCookie {
+				extractCookieSecrets(value, add)
+				continue
+			}
+			collapsed := collapseWhitespace(value)
+			add(collapsed)
+			if _, rest, ok := strings.Cut(collapsed, " "); ok {
+				add(rest)
 			}
 		}
 	}
-	return max
 }
 
-func redactSnippet(snippet, rawURL string, headers http.Header) string {
-	if parsed, err := url.Parse(rawURL); err == nil {
-		q := parsed.Query()
-		for _, key := range sensitiveQueryKeys {
-			snippet = replaceQuerySecret(snippet, q.Get(key))
-		}
-	}
-	for name, values := range headers {
-		if !credentialHeader(name) {
+func extractCookieSecrets(value string, add func(string)) {
+	add(value)
+	for _, rawPart := range strings.Split(value, ";") {
+		part := strings.TrimSpace(rawPart)
+		_, cookieVal, ok := strings.Cut(part, "=")
+		if !ok {
+			add(part)
 			continue
 		}
-		for _, value := range values {
-			snippet = replaceSecret(snippet, value)
-			if rest, ok := strings.CutPrefix(value, "Bearer "); ok {
-				snippet = replaceSecret(snippet, rest)
-			}
+		v := strings.TrimSpace(cookieVal)
+		unquoted := strings.Trim(v, "\"")
+		if len(collapseWhitespace(unquoted)) >= minSecretLen {
+			add(part)
+			add(v)
+			add(unquoted)
 		}
 	}
-	return snippet
+}
+
+func isSensitiveQueryKey(key string) bool {
+	for _, k := range sensitiveQueryKeys {
+		if strings.EqualFold(key, k) {
+			return true
+		}
+	}
+	return false
+}
+
+func isRawSensitiveQueryKey(rawK string) bool {
+	if isSensitiveQueryKey(rawK) {
+		return true
+	}
+	unescaped, err := url.QueryUnescape(rawK)
+	return err == nil && isSensitiveQueryKey(unescaped)
 }
 
 func credentialHeader(name string) bool {
 	lower := strings.ToLower(name)
-	return strings.Contains(lower, "key") || strings.Contains(lower, "token") || strings.Contains(lower, "auth")
-}
-
-func replaceQuerySecret(snippet, value string) string {
-	snippet = replaceSecret(snippet, value)
-	escaped := url.QueryEscape(value)
-	snippet = replaceSecret(snippet, escaped)
-	// url.Values.Encode uses '+' for spaces; QueryEscape uses %20.
-	return replaceSecret(snippet, strings.ReplaceAll(escaped, "%20", "+"))
-}
-
-func replaceSecret(snippet, secret string) string {
-	if len(secret) < 8 {
-		return snippet
+	for _, sub := range credentialHeaderSubstrings {
+		if strings.Contains(lower, sub) {
+			return true
+		}
 	}
-	return strings.ReplaceAll(snippet, secret, "REDACTED")
+	return false
+}
+
+func maxSecretLen(secrets []string) int {
+	maxLen := 0
+	for _, s := range secrets {
+		if len(s) > maxLen {
+			maxLen = len(s)
+		}
+	}
+	return maxLen
+}
+
+func redactAndBoundTail(s string, secrets []string, maxSecret int, truncated bool) string {
+	safeEnd := computeSafeEnd(s, maxSecret, truncated)
+	if safeEnd <= 0 {
+		return ""
+	}
+	if len(secrets) == 0 {
+		return s[:safeEnd]
+	}
+	spans := findSecretSpans(s, secrets)
+	if len(spans) == 0 {
+		return s[:safeEnd]
+	}
+	return applyRedactions(s, mergeSpans(spans), safeEnd)
+}
+
+func computeSafeEnd(s string, maxSecret int, truncated bool) int {
+	if !truncated || maxSecret <= 0 {
+		return len(s)
+	}
+	safeEnd := len(s) - maxSecret
+	if safeEnd <= 0 {
+		return 0
+	}
+	return len(truncateUTF8(s, safeEnd))
+}
+
+func findSecretSpans(s string, secrets []string) []span {
+	var spans []span
+	for _, secret := range secrets {
+		for offset := 0; offset < len(s); {
+			idx := strings.Index(s[offset:], secret)
+			if idx < 0 {
+				break
+			}
+			start := offset + idx
+			spans = append(spans, span{start: start, end: start + len(secret)})
+			offset = start + 1
+		}
+	}
+	return spans
+}
+
+func mergeSpans(spans []span) []span {
+	if len(spans) <= 1 {
+		return spans
+	}
+	slices.SortFunc(spans, func(a, b span) int {
+		if c := cmp.Compare(a.start, b.start); c != 0 {
+			return c
+		}
+		return cmp.Compare(b.end, a.end)
+	})
+	merged := spans[:1]
+	for _, sp := range spans[1:] {
+		last := &merged[len(merged)-1]
+		if sp.start < last.end {
+			if sp.end > last.end {
+				last.end = sp.end
+			}
+			continue
+		}
+		merged = append(merged, sp)
+	}
+	return merged
+}
+
+func applyRedactions(s string, merged []span, safeEnd int) string {
+	var b strings.Builder
+	pos := 0
+	for _, sp := range merged {
+		if sp.start >= safeEnd {
+			break
+		}
+		b.WriteString(s[pos:sp.start])
+		b.WriteString("REDACTED")
+		pos = sp.end
+		if pos >= safeEnd {
+			break
+		}
+	}
+	if pos < safeEnd {
+		b.WriteString(s[pos:safeEnd])
+	}
+	return b.String()
+}
+
+func collapseWhitespace(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func trimIncompleteTrailingUTF8(b []byte) []byte {
+	if len(b) == 0 {
+		return b
+	}
+	start := len(b) - 1
+	minStart := max(0, len(b)-utf8.UTFMax+1)
+	for start > minStart && !utf8.RuneStart(b[start]) {
+		start--
+	}
+	if utf8.RuneStart(b[start]) && !utf8.FullRune(b[start:]) {
+		return b[:start]
+	}
+	return b
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := 0
+	for i := range s {
+		if i > maxBytes {
+			break
+		}
+		cut = i
+	}
+	return s[:cut]
 }
