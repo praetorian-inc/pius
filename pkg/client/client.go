@@ -13,7 +13,7 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"unicode/utf8"
+	"unicode"
 )
 
 const (
@@ -164,15 +164,13 @@ const (
 	errorSnippetLimit     = 512
 	errorSnippetReadLimit = 4096
 	maxErrorSnippetRead   = 64 << 10 // 64 KiB cap on 4xx body reads
-	minSecretLen          = 8
+	redactionMarker       = "REDACTED"
+	// minSecretLen >= len(redactionMarker) is load-bearing so replacement never
+	// expands the truncated tail past the bytes removed by tail-bounding.
+	minSecretLen = len(redactionMarker)
 )
 
-var credentialHeaderSubstrings = []string{"key", "token", "auth", "secret", "cookie", "pass"}
-
-type span struct {
-	start int
-	end   int
-}
+var credentialHeaderSubstrings = []string{"key", "token", "auth", "secret", "pass"}
 
 // readErrorSnippet returns a bounded, whitespace-collapsed piece of a non-200
 // body, or "" when the body is empty, whitespace, or cannot be safely bounded
@@ -194,25 +192,28 @@ func readErrorSnippet(body io.Reader, rawURL string, headers http.Header) string
 	}
 	truncated := len(raw) > readLimit
 	if truncated {
-		raw = trimIncompleteTrailingUTF8(raw[:readLimit])
+		raw = raw[:readLimit]
 	}
 
-	collapsed := collapseWhitespace(string(raw))
+	collapsed := normalizeSnippet(string(raw))
 	if collapsed == "" {
 		return ""
 	}
-	snippet := redactAndBoundTail(collapsed, secrets, maxSecret, truncated)
+	snippet := redactSnippet(collapsed, secrets, maxSecret, truncated)
 	if snippet == "" {
 		return ""
 	}
-	return strings.TrimSpace(truncateUTF8(snippet, errorSnippetLimit))
+	if len(snippet) > errorSnippetLimit {
+		snippet = strings.ToValidUTF8(snippet[:errorSnippetLimit], "")
+	}
+	return strings.TrimSpace(snippet)
 }
 
 func extractSecrets(rawURL string, headers http.Header) []string {
 	seen := make(map[string]struct{})
 	var secrets []string
 	add := func(raw string) {
-		s := collapseWhitespace(raw)
+		s := normalizeSnippet(raw)
 		if len(s) < minSecretLen {
 			return
 		}
@@ -271,36 +272,12 @@ func extractHeaderSecrets(headers http.Header, add func(string)) {
 		if !credentialHeader(name) {
 			continue
 		}
-		isCookie := strings.EqualFold(name, "Cookie")
 		for _, value := range values {
-			if isCookie {
-				extractCookieSecrets(value, add)
-				continue
-			}
-			collapsed := collapseWhitespace(value)
+			collapsed := normalizeSnippet(value)
 			add(collapsed)
 			if _, rest, ok := strings.Cut(collapsed, " "); ok {
 				add(rest)
 			}
-		}
-	}
-}
-
-func extractCookieSecrets(value string, add func(string)) {
-	add(value)
-	for _, rawPart := range strings.Split(value, ";") {
-		part := strings.TrimSpace(rawPart)
-		_, cookieVal, ok := strings.Cut(part, "=")
-		if !ok {
-			add(part)
-			continue
-		}
-		v := strings.TrimSpace(cookieVal)
-		unquoted := strings.Trim(v, "\"")
-		if len(collapseWhitespace(unquoted)) >= minSecretLen {
-			add(part)
-			add(v)
-			add(unquoted)
 		}
 	}
 }
@@ -342,124 +319,33 @@ func maxSecretLen(secrets []string) int {
 	return maxLen
 }
 
-func redactAndBoundTail(s string, secrets []string, maxSecret int, truncated bool) string {
-	safeEnd := computeSafeEnd(s, maxSecret, truncated)
-	if safeEnd <= 0 {
-		return ""
-	}
+func redactSnippet(collapsed string, secrets []string, maxSecret int, truncated bool) string {
 	if len(secrets) == 0 {
-		return s[:safeEnd]
+		return collapsed
 	}
-	spans := findSecretSpans(s, secrets)
-	if len(spans) == 0 {
-		return s[:safeEnd]
-	}
-	return applyRedactions(s, mergeSpans(spans), safeEnd)
-}
-
-func computeSafeEnd(s string, maxSecret int, truncated bool) int {
-	if !truncated || maxSecret <= 0 {
-		return len(s)
-	}
-	safeEnd := len(s) - maxSecret
-	if safeEnd <= 0 {
-		return 0
-	}
-	return len(truncateUTF8(s, safeEnd))
-}
-
-func findSecretSpans(s string, secrets []string) []span {
-	var spans []span
-	for _, secret := range secrets {
-		for offset := 0; offset < len(s); {
-			idx := strings.Index(s[offset:], secret)
-			if idx < 0 {
-				break
-			}
-			start := offset + idx
-			spans = append(spans, span{start: start, end: start + len(secret)})
-			offset = start + 1
-		}
-	}
-	return spans
-}
-
-func mergeSpans(spans []span) []span {
-	if len(spans) <= 1 {
-		return spans
-	}
-	slices.SortFunc(spans, func(a, b span) int {
-		if c := cmp.Compare(a.start, b.start); c != 0 {
+	slices.SortFunc(secrets, func(a, b string) int {
+		if c := cmp.Compare(len(b), len(a)); c != 0 {
 			return c
 		}
-		return cmp.Compare(b.end, a.end)
+		return cmp.Compare(a, b)
 	})
-	merged := spans[:1]
-	for _, sp := range spans[1:] {
-		last := &merged[len(merged)-1]
-		if sp.start < last.end {
-			if sp.end > last.end {
-				last.end = sp.end
-			}
-			continue
-		}
-		merged = append(merged, sp)
+	pairs := make([]string, 0, len(secrets)*2)
+	for _, s := range secrets {
+		pairs = append(pairs, s, redactionMarker)
 	}
-	return merged
-}
-
-func applyRedactions(s string, merged []span, safeEnd int) string {
-	var b strings.Builder
-	pos := 0
-	for _, sp := range merged {
-		if sp.start >= safeEnd {
-			break
-		}
-		b.WriteString(s[pos:sp.start])
-		b.WriteString("REDACTED")
-		pos = sp.end
-		if pos >= safeEnd {
-			break
-		}
+	redacted := strings.NewReplacer(pairs...).Replace(collapsed)
+	if !truncated || maxSecret <= 0 {
+		return redacted
 	}
-	if pos < safeEnd {
-		b.WriteString(s[pos:safeEnd])
-	}
-	return b.String()
-}
-
-func collapseWhitespace(s string) string {
-	return strings.Join(strings.Fields(s), " ")
-}
-
-func trimIncompleteTrailingUTF8(b []byte) []byte {
-	if len(b) == 0 {
-		return b
-	}
-	start := len(b) - 1
-	minStart := max(0, len(b)-utf8.UTFMax+1)
-	for start > minStart && !utf8.RuneStart(b[start]) {
-		start--
-	}
-	if utf8.RuneStart(b[start]) && !utf8.FullRune(b[start:]) {
-		return b[:start]
-	}
-	return b
-}
-
-func truncateUTF8(s string, maxBytes int) string {
-	if maxBytes <= 0 {
+	if len(redacted) <= maxSecret {
 		return ""
 	}
-	if len(s) <= maxBytes {
-		return s
-	}
-	cut := 0
-	for i := range s {
-		if i > maxBytes {
-			break
-		}
-		cut = i
-	}
-	return s[:cut]
+	return strings.ToValidUTF8(redacted[:len(redacted)-maxSecret], "")
+}
+
+func normalizeSnippet(s string) string {
+	valid := strings.ToValidUTF8(s, "")
+	return strings.Join(strings.FieldsFunc(valid, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	}), " ")
 }

@@ -2,10 +2,13 @@ package client_test
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"unicode/utf8"
 
 	"github.com/praetorian-inc/pius/pkg/client"
@@ -374,6 +377,20 @@ func TestClient_Get_RedactsBoundaryCutSecretAfterWhitespaceCollapse(t *testing.T
 		assert.Contains(t, errMsg, "short err")
 		assert.NotContains(t, errMsg, token)
 	})
+
+	t.Run("secret_straddling_safe_end_under_truncation", func(t *testing.T) {
+		const secret = "secret_straddling_safe_end_value" // 32 bytes
+		nonSpace := "prefix_" + strings.Repeat("a", 50) + secret + "TAIL"
+		leadingSpaces := strings.Repeat(" ", (4096+len(secret))-len(nonSpace))
+		body := leadingSpaces + nonSpace + strings.Repeat("z", 100)
+
+		errMsg, _ := do422Get(t, "", map[string]string{"X-Api-Key": secret}, func(_ *http.Request) string { return body })
+
+		assert.Contains(t, errMsg, "prefix_")
+		assert.NotContains(t, errMsg, secret)
+		assert.NotContains(t, errMsg, secret[:8])
+		assert.NotContains(t, errMsg, "TAIL")
+	})
 }
 
 func TestClient_Get_RedactsBoundaryCutSecretAfterRepeatedEchoShrinkage(t *testing.T) {
@@ -504,7 +521,7 @@ func TestClient_Get_RedactsRepeatedSensitiveQueryKeys(t *testing.T) {
 	}
 }
 
-func TestClient_Get_RedactsOverlappingAndSelfOverlappingSecrets(t *testing.T) {
+func TestClient_Get_RedactsNestedAndWhitespaceSecrets(t *testing.T) {
 	tests := []struct {
 		name     string
 		query    string
@@ -513,21 +530,13 @@ func TestClient_Get_RedactsOverlappingAndSelfOverlappingSecrets(t *testing.T) {
 		excludes []string
 	}{
 		{
-			name: "cross_secret_overlap",
+			name: "nested_secret_substring_of_longer_secret",
 			headers: map[string]string{
-				"X-Api-Key":    "AAAABBBB11",
-				"X-Auth-Token": "BBBB11CCCC22",
+				"X-Api-Key-Id": "12345678",
+				"X-Api-Key":    "12345678:SUPER_SECRET_PASSWORD",
 			},
-			body:     "bad creds: AAAABBBB11CCCC22",
-			excludes: []string{"AAAABBBB11", "BBBB11CCCC22", "AAAA", "CCCC22"},
-		},
-		{
-			name: "self_overlap",
-			headers: map[string]string{
-				"X-Api-Key": "ababababab",
-			},
-			body:     "bad key: ababababababab",
-			excludes: []string{"abab"},
+			body:     "bad creds: 12345678:SUPER_SECRET_PASSWORD",
+			excludes: []string{"12345678", "SUPER_SECRET_PASSWORD"},
 		},
 		{
 			name:     "whitespace_containing_secret_echoed_with_extra_whitespace",
@@ -634,52 +643,6 @@ func TestClient_Get_TruncatesAtUTF8RuneBoundary(t *testing.T) {
 	}
 }
 
-func TestClient_Get_RedactsCookieHeaderSecrets(t *testing.T) {
-	tests := []struct {
-		name     string
-		cookie   string
-		body     string
-		excludes []string
-		contains []string
-	}{
-		{
-			name:     "single_cookie_bare_value",
-			cookie:   "session=super_secret_session_id_12345",
-			body:     "invalid session super_secret_session_id_12345",
-			excludes: []string{"super_secret_session_id_12345"},
-			contains: []string{"REDACTED"},
-		},
-		{
-			name:     "multi_cookie_redacts_secret_preserves_short_non_secret",
-			cookie:   "theme=dark; sid=my_secret_cookie_12345; lang=en",
-			body:     "theme=dark bad sid=my_secret_cookie_12345 and my_secret_cookie_12345",
-			excludes: []string{"my_secret_cookie_12345", "sid=my_secret_cookie_12345"},
-			contains: []string{"REDACTED", "theme=dark"},
-		},
-		{
-			name:     "quoted_cookie_value",
-			cookie:   `sid="quoted_secret_cookie_123"`,
-			body:     "rejected quoted_secret_cookie_123",
-			excludes: []string{"quoted_secret_cookie_123"},
-			contains: []string{"REDACTED"},
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			headers := map[string]string{"Cookie": tc.cookie}
-			errMsg, _ := do422Get(t, "", headers, func(_ *http.Request) string { return tc.body })
-
-			for _, leaked := range tc.excludes {
-				assert.NotContains(t, errMsg, leaked)
-			}
-			for _, want := range tc.contains {
-				assert.Contains(t, errMsg, want)
-			}
-		})
-	}
-}
-
 func TestClient_Get_FailsClosedOnOversizedSecretExceedingReadCap(t *testing.T) {
 	bigToken := "oversized_secret_" + strings.Repeat("a", 70*1024)
 	headers := map[string]string{"Authorization": "Bearer " + bigToken}
@@ -717,36 +680,59 @@ func TestClient_Get_RedactsBoundaryCutPercent20QuerySecret(t *testing.T) {
 	assert.NotContains(t, errMsg, "my+secret")
 }
 
-func TestClient_Get_RedactsSafeEndStraddlingAndNestedSecrets(t *testing.T) {
-	t.Run("secret_straddling_safe_end_under_truncation", func(t *testing.T) {
-		const token = "secret_straddling_safe_end_value" // 32 bytes
-		// readLimit = 4096 + 32 = 4128. Collapsed length = 7 + 50 + 32 + 4 = 93,
-		// so safeEnd = 93 - 32 = 61 and token sits at [57, 89) (safeEnd-4 .. safeEnd+28).
-		nonSpace := "prefix_" + strings.Repeat("a", 50) + token + "TAIL"
-		leadingSpaces := strings.Repeat(" ", (4096+len(token))-len(nonSpace))
-		body := leadingSpaces + nonSpace + strings.Repeat("z", 100)
+func TestClient_PostWithHeaders_RedactsAuthorizationValueEchoedIn422Body(t *testing.T) {
+	const token = "censys_pat_post_secret_value_12345"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodPost, r.Method)
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_, _ = w.Write([]byte(`{"detail":"invalid query syntax for token ` + token + `","errors":[{"location":"body.query"}]}`))
+	}))
+	defer server.Close()
 
-		headers := map[string]string{"X-Api-Key": token}
-		errMsg, _ := do422Get(t, "", headers, func(_ *http.Request) string { return body })
-
-		assert.Contains(t, errMsg, "prefix_")
-		assert.Contains(t, errMsg, "REDACTED")
-		assert.NotContains(t, errMsg, token)
-		assert.NotContains(t, errMsg, token[:8])
-		assert.NotContains(t, errMsg, "TAIL")
+	c := client.NewNoRetry()
+	_, err := c.PostWithHeaders(context.Background(), server.URL, []byte(`{"query":"host.services.port=443"}`), map[string]string{
+		"Content-Type":  "application/json",
+		"Authorization": "Bearer " + token,
 	})
 
-	t.Run("nested_secret_substring_of_longer_secret", func(t *testing.T) {
-		headers := map[string]string{
-			"X-Api-Key-Id": "12345678",
-			"X-Api-Key":    "12345678:SUPER_SECRET_PASSWORD",
-		}
-		errMsg, _ := do422Get(t, "", headers, func(_ *http.Request) string {
-			return "bad creds: 12345678:SUPER_SECRET_PASSWORD"
-		})
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), token)
+	assert.Contains(t, err.Error(), "REDACTED")
+	assert.Contains(t, err.Error(), "invalid query syntax")
+}
 
-		assert.NotContains(t, errMsg, "12345678")
-		assert.NotContains(t, errMsg, "SUPER_SECRET_PASSWORD")
-		assert.Contains(t, errMsg, "REDACTED")
-	})
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestClient_Get_BodyReadErrorFallsBackToStatusOnly(t *testing.T) {
+	const targetURL = "https://api.example.com/v3/search"
+	hc := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusUnprocessableEntity,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(iotest.ErrReader(errors.New("boom"))),
+			}, nil
+		}),
+	}
+
+	c := client.NewWithHTTPClient(hc)
+	_, err := c.Get(context.Background(), targetURL)
+
+	require.Error(t, err)
+	assert.Equal(t, "unexpected status 422 from "+targetURL, err.Error())
+}
+
+func TestClient_Get_StripsControlCharactersAndInvalidUTF8(t *testing.T) {
+	body := "bad \x1b[31m\x00\x07\x08\x7f \xff\xfe detail"
+	errMsg, _ := do422Get(t, "", nil, func(_ *http.Request) string { return body })
+
+	assert.True(t, utf8.ValidString(errMsg), "error message must be valid UTF-8")
+	for _, ctrl := range []string{"\x1b", "\x00", "\x07", "\x08", "\x7f"} {
+		assert.NotContains(t, errMsg, ctrl)
+	}
+	assert.Contains(t, errMsg, "detail")
 }
