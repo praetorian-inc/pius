@@ -32,9 +32,10 @@ func NewGLEIFPlugin(c *client.Client) *GLEIFPlugin {
 //  1. Resolve OrgName to an LEI via fuzzycompletions
 //  2. Fetch direct and ultimate parent entities
 //  3. Fetch all direct subsidiaries (paginated)
-//  4. Fetch siblings — children of each parent that aren't the primary entity
-//  5. Fetch international branches of each emitted entity whose record exposes branches
-//  6. Search for residual active LEIs whose legal name starts with the brand
+//  4. Fetch indirect ultimate subsidiaries of the primary entity (link-gated, paginated)
+//  5. Fetch siblings — children of each parent that aren't the primary entity
+//  6. Fetch international branches of each emitted entity whose record exposes branches
+//  7. Search for residual active LEIs whose legal name starts with the brand
 //     and that have no parent, head-office, or fund-manager relationship
 //
 // All enrichment steps are best-effort: HTTP errors log a warning and continue.
@@ -122,6 +123,9 @@ func (p *GLEIFPlugin) Run(ctx context.Context, input plugins.Input) ([]plugins.F
 	if err := p.enrichChildren(ctx, primary.ID, "", "subsidiary", p.primaryName, &out); err != nil {
 		return uniqueFindings(out.findings), err
 	}
+	if err := p.enrichUltimateChildren(ctx, primary, &out); err != nil {
+		return uniqueFindings(out.findings), err
+	}
 	for _, parent := range parents {
 		if err := p.enrichChildren(ctx, parent.lei, primary.ID, "sibling", parent.name, &out); err != nil {
 			return uniqueFindings(out.findings), err
@@ -177,6 +181,14 @@ func hasBranches(record leiRecord) bool {
 	return record.Relationships.Branches.Links["related"] != ""
 }
 
+func hasDirectChildren(record *leiRecord) bool {
+	return record != nil && record.Relationships.DirectChildren.Links["related"] != ""
+}
+
+func hasUltimateChildren(record *leiRecord) bool {
+	return record != nil && record.Relationships.UltimateChildren.Links["related"] != ""
+}
+
 // enrichParents fetches direct and ultimate parent entities, emits findings for
 // each, and returns their confirmed GLEIF names for primary and sibling metadata.
 // Best-effort: errors log and continue.
@@ -228,8 +240,11 @@ func (p *GLEIFPlugin) emitRelated(ctx context.Context, lei, relation string, out
 // excludeLEI), and returns a context error if the context is cancelled.
 func (p *GLEIFPlugin) enrichChildren(ctx context.Context, lei, excludeLEI, relation, corporateParent string, out *gleifResults) error {
 	children, err := p.getChildren(ctx, lei)
-	if err != nil && ctx.Err() != nil {
-		return ctx.Err()
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		log.Printf("[gleif] %s failed for %s: %v", relation, lei, err)
 	}
 	for _, child := range children {
 		if child.ID == excludeLEI || child.Attributes.Entity.LegalName.Name == "" {
@@ -238,6 +253,53 @@ func (p *GLEIFPlugin) enrichChildren(ctx context.Context, lei, excludeLEI, relat
 		out.addHierarchy(p.recordToPreseed(child, relation, corporateParent), child, relation)
 	}
 	return nil
+}
+
+// enrichUltimateChildren fetches indirect subsidiaries of primary via
+// /ultimate-children when the primary record advertises the relationship link.
+// Entities already emitted (primary, parents, direct subsidiaries) are skipped
+// by LEI so direct-subsidiary provenance is preserved, and inactive, branch,
+// and fund records are filtered in Go.
+func (p *GLEIFPlugin) enrichUltimateChildren(ctx context.Context, primary *leiRecord, out *gleifResults) error {
+	if !hasUltimateChildren(primary) {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	children, err := p.getRelationRecords(ctx, primary.ID, "ultimate-children")
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		log.Printf("[gleif] ultimate children failed for %s: %v", primary.ID, err)
+	}
+	seen := leiSet(out.findings)
+	for _, child := range children {
+		if child.ID == primary.ID || !isEligibleUltimateChild(child) {
+			continue
+		}
+		if _, ok := seen[child.ID]; ok {
+			continue
+		}
+		out.addHierarchy(p.recordToPreseed(child, "ultimate-subsidiary", ""), child, "ultimate-subsidiary")
+		seen[child.ID] = struct{}{}
+	}
+	return nil
+}
+
+func isEligibleUltimateChild(child leiRecord) bool {
+	entity := child.Attributes.Entity
+	if child.ID == "" || entity.LegalName.Name == "" || entity.Status != "ACTIVE" {
+		return false
+	}
+	if entity.Category == "BRANCH" || len(child.Relationships.HeadOffice.Links) > 0 {
+		return false
+	}
+	if entity.Category == "FUND" || len(child.Relationships.FundManager.Links) > 0 {
+		return false
+	}
+	return true
 }
 
 func uniqueFindings(findings []plugins.Finding) []plugins.Finding {
@@ -270,8 +332,11 @@ func (p *GLEIFPlugin) enrichBranches(ctx context.Context, out *gleifResults) err
 			continue
 		}
 		branchRelation := "branch"
-		if host.relation == "sibling" {
+		switch host.relation {
+		case "sibling":
 			branchRelation = "sibling-branch"
+		case "ultimate-subsidiary":
+			branchRelation = "ultimate-subsidiary-branch"
 		}
 		for _, branch := range branches {
 			name := branch.Attributes.Entity.LegalName.Name
@@ -546,7 +611,7 @@ func (p *GLEIFPlugin) resolveEntity(ctx context.Context, name string) (*leiRecor
 		if record.Attributes.Entity.Status != "ACTIVE" {
 			continue
 		}
-		if hasParent(record) || p.hasChildren(ctx, lei) {
+		if hasParent(record) || p.hasChildren(ctx, record) {
 			return record, i, nil
 		}
 	}
@@ -555,10 +620,21 @@ func (p *GLEIFPlugin) resolveEntity(ctx context.Context, name string) (*leiRecor
 
 // ── API methods ───────────────────────────────────────────────────────────────
 
-// hasChildren reports whether the entity has any direct children in GLEIF.
-func (p *GLEIFPlugin) hasChildren(ctx context.Context, lei string) bool {
+// hasChildren reports whether the entity has any direct or ultimate children in GLEIF.
+// Checks relationship links on the record first to avoid extra HTTP calls, falling
+// back to /direct-children?page[size]=1 when neither link is populated.
+func (p *GLEIFPlugin) hasChildren(ctx context.Context, record *leiRecord) bool {
+	if record == nil {
+		return false
+	}
+	if hasDirectChildren(record) || hasUltimateChildren(record) {
+		return true
+	}
+	if record.ID == "" || record.ID == "." || record.ID == ".." {
+		return false
+	}
 	u := fmt.Sprintf("%s/lei-records/%s/direct-children?page[size]=1",
-		p.gleifBase(), url.PathEscape(lei))
+		p.gleifBase(), url.PathEscape(record.ID))
 	body, err := p.client.GetWithHeaders(ctx, u, gleifHeaders)
 	if err != nil {
 		return false
@@ -661,8 +737,12 @@ func (p *GLEIFPlugin) getRelationRecords(ctx context.Context, lei, relation stri
 		if len(resp.Data) == 0 ||
 			resp.Meta.Pagination.LastPage == 0 ||
 			resp.Meta.Pagination.CurrentPage >= resp.Meta.Pagination.LastPage ||
-			page >= resp.Meta.Pagination.LastPage ||
-			page >= maxGLEIFPages {
+			page >= resp.Meta.Pagination.LastPage {
+			break
+		}
+		if page >= maxGLEIFPages {
+			log.Printf("[gleif] %s for %s truncated at page cap %d (lastPage=%d, total=%d)",
+				relation, lei, maxGLEIFPages, resp.Meta.Pagination.LastPage, resp.Meta.Pagination.Total)
 			break
 		}
 		select {
@@ -717,7 +797,7 @@ func (p *GLEIFPlugin) recordToPreseed(record leiRecord, relation, corporateParen
 
 	// Signal 2: Relationship provenance. A top-ranked resolution plus a
 	// registered direct relationship reaches the high-confidence threshold;
-	// indirect siblings and later resolution candidates remain reviewable.
+	// indirect subsidiaries, siblings, and later resolution candidates remain reviewable.
 	switch relation {
 	case "direct-parent":
 		plugins.AddConfidence(&f, 50,
@@ -728,12 +808,18 @@ func (p *GLEIFPlugin) recordToPreseed(record leiRecord, relation, corporateParen
 	case "subsidiary":
 		plugins.AddConfidence(&f, 50,
 			fmt.Sprintf("LEI registry lists %q as direct subsidiary of %q", name, p.primaryName))
+	case "ultimate-subsidiary":
+		plugins.AddConfidence(&f, 40,
+			fmt.Sprintf("LEI registry lists %q as ultimate (indirect) subsidiary of %q", name, p.primaryName))
 	case "sibling":
 		plugins.AddConfidence(&f, 30,
 			fmt.Sprintf("Shares corporate parent with %q (discovered via LEI hierarchy)", p.primaryName))
 	case "branch":
 		plugins.AddConfidence(&f, 50,
 			fmt.Sprintf("LEI registry lists %q as international branch of %q", name, corporateParent))
+	case "ultimate-subsidiary-branch":
+		plugins.AddConfidence(&f, 40,
+			fmt.Sprintf("LEI registry lists %q as international branch of ultimate subsidiary %q", name, corporateParent))
 	case "sibling-branch":
 		plugins.AddConfidence(&f, 30,
 			fmt.Sprintf("LEI registry lists %q as international branch of sibling %q", name, corporateParent))
@@ -807,6 +893,7 @@ type leiEntity struct {
 	LegalAddress             leiAddress     `json:"legalAddress"`
 	HeadquartersAddress      leiAddress     `json:"headquartersAddress"`
 	Jurisdiction             string         `json:"jurisdiction"`
+	Category                 string         `json:"category"`
 	Industry                 string         `json:"industry"`
 	KnownWebsites            []string       `json:"knownWebsites"`
 	Status                   string         `json:"status"`
@@ -825,11 +912,13 @@ type leiAddress struct {
 }
 
 type leiRelationships struct {
-	DirectParent   leiRelationshipEntry `json:"direct-parent"`
-	UltimateParent leiRelationshipEntry `json:"ultimate-parent"`
-	HeadOffice     leiRelationshipEntry `json:"head-office"`
-	FundManager    leiRelationshipEntry `json:"fund-manager"`
-	Branches       leiRelationshipEntry `json:"branches"`
+	DirectParent     leiRelationshipEntry `json:"direct-parent"`
+	UltimateParent   leiRelationshipEntry `json:"ultimate-parent"`
+	DirectChildren   leiRelationshipEntry `json:"direct-children"`
+	UltimateChildren leiRelationshipEntry `json:"ultimate-children"`
+	HeadOffice       leiRelationshipEntry `json:"head-office"`
+	FundManager      leiRelationshipEntry `json:"fund-manager"`
+	Branches         leiRelationshipEntry `json:"branches"`
 }
 
 type leiRelationshipEntry struct {
