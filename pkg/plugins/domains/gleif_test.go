@@ -1480,31 +1480,72 @@ func gleifFindingValues(findings []plugins.Finding) []string {
 }
 
 func gleifFuzzyMultiResp(leis ...string) []byte {
-	data := make([]map[string]any, 0, len(leis))
-	for _, lei := range leis {
-		data = append(data, map[string]any{
-			"type":       "fuzzycompletions",
-			"attributes": map[string]string{"value": "matched"},
-			"relationships": map[string]any{
-				"lei-records": map[string]any{
-					"data": map[string]string{"type": "lei-records", "id": lei},
-				},
-			},
-		})
+	items := make([]string, len(leis))
+	for i, lei := range leis {
+		items[i] = fmt.Sprintf(`{"type":"fuzzycompletions","attributes":{"value":"matched"},"relationships":{"lei-records":{"data":{"type":"lei-records","id":%q}}}}`, lei)
 	}
-	b, _ := json.Marshal(map[string]any{"data": data})
-	return b
+	return []byte(`{"data":[` + strings.Join(items, ",") + `]}`)
 }
 
-func gleifRawRecordResp(rawRecord string) []byte {
-	return []byte(fmt.Sprintf(`{"data":%s}`, rawRecord))
+func withDirectChildrenLink(r leiRecord) leiRecord {
+	r.Relationships.DirectChildren.Links = map[string]string{"related": "https://api.gleif.org/api/v1/lei-records/" + r.ID + "/direct-children"}
+	return r
+}
+func withUltimateChildrenLink(r leiRecord) leiRecord {
+	r.Relationships.UltimateChildren.Links = map[string]string{"related": "https://api.gleif.org/api/v1/lei-records/" + r.ID + "/ultimate-children"}
+	return r
+}
+func withBranchesLink(r leiRecord) leiRecord {
+	r.Relationships.Branches.Links = map[string]string{"related": "https://api.gleif.org/api/v1/lei-records/" + r.ID + "/branches"}
+	return r
+}
+func jsonHandler(payload []byte) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(payload) }
+}
+func failRoute(t *testing.T, msg string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		assert.Failf(t, msg, "unexpected request: %s", r.URL.Path)
+		http.NotFound(w, r)
+	}
 }
 
-func gleifRawPageResp(currentPage, lastPage, total int, rawRecords ...string) []byte {
-	return []byte(fmt.Sprintf(
-		`{"data":[%s],"meta":{"pagination":{"currentPage":%d,"lastPage":%d,"total":%d}}}`,
-		strings.Join(rawRecords, ","), currentPage, lastPage, total,
-	))
+func newGLEIFMockServer(t *testing.T, routes map[string]http.HandlerFunc) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch h := routes[r.URL.Path]; {
+		case h != nil:
+			h(w, r)
+		case routes["*/branches"] != nil && strings.HasSuffix(r.URL.Path, "/branches"):
+			routes["*/branches"](w, r)
+		case routes["*/ultimate-children"] != nil && strings.HasSuffix(r.URL.Path, "/ultimate-children"):
+			routes["*/ultimate-children"](w, r)
+		case routes["*"] != nil:
+			routes["*"](w, r)
+		case r.URL.Path == "/lei-records":
+			_, _ = w.Write(gleifSearchResp(0))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func runGLEIFPrimary(t *testing.T, primary leiRecord, extra map[string]http.HandlerFunc) ([]plugins.Finding, map[string]plugins.Finding) {
+	t.Helper()
+	routes := map[string]http.HandlerFunc{
+		"/fuzzycompletions": jsonHandler(gleifFuzzyResp(primary.ID)), "/lei-records/" + primary.ID: jsonHandler(gleifRecordResp(primary)),
+		"/lei-records/" + primary.ID + "/direct-children": jsonHandler(gleifChildrenResp(1, 1)),
+	}
+	for k, v := range extra {
+		routes[k] = v
+	}
+	srv := newGLEIFMockServer(t, routes)
+	defer srv.Close()
+	findings, err := (&GLEIFPlugin{client: client.NewNoRetry(), baseURL: srv.URL}).Run(context.Background(), plugins.Input{OrgName: primary.Attributes.Entity.LegalName.Name})
+	require.NoError(t, err)
+	return findings, gleifFindingsByValue(findings)
 }
 
 func captureGLEIFLogs(t *testing.T) *bytes.Buffer {
@@ -1516,261 +1557,30 @@ func captureGLEIFLogs(t *testing.T) *bytes.Buffer {
 	return &buf
 }
 
+func assertGLEIFFinding(t *testing.T, names map[string]plugins.Finding, name, corpParent string, res, rel int, review bool, just ...string) plugins.Finding {
+	t.Helper()
+	f, ok := names[name]
+	require.True(t, ok, "missing finding %q", name)
+	if corpParent == "" {
+		assert.NotContains(t, f.Data, "corporate_parent")
+	} else {
+		assert.Equal(t, corpParent, f.Data["corporate_parent"])
+	}
+	require.Len(t, f.Confidences, 2)
+	assert.Equal(t, []int{res, rel, res + rel}, []int{f.Confidences[0].Score, f.Confidences[1].Score, plugins.TotalConfidence(f)})
+	assert.Equal(t, review, plugins.NeedsReview(f))
+	for _, j := range just {
+		assert.Contains(t, f.Confidences[1].Justification, j)
+	}
+	return f
+}
+
 // ── Ultimate children tests (ENG-11996) ───────────────────────────────────────
 
-func TestGLEIFPlugin_Run_UltimateChildren_DirectAndIndirectDeduplication(t *testing.T) {
-	primaryJSON := `{
-		"id": "LEI001",
-		"attributes": {
-			"entity": {
-				"legalName": {"name": "Acme Global Holdings"},
-				"legalAddress": {"country": "US"},
-				"jurisdiction": "US",
-				"status": "ACTIVE",
-				"category": "GENERAL"
-			}
-		},
-		"relationships": {
-			"ultimate-children": {"links": {"related": "https://api.gleif.org/api/v1/lei-records/LEI001/ultimate-children"}}
-		}
-	}`
-	directSubJSON := `{
-		"id": "LEI010",
-		"attributes": {
-			"entity": {
-				"legalName": {"name": "Acme US Inc"},
-				"legalAddress": {"country": "US"},
-				"jurisdiction": "US",
-				"status": "ACTIVE",
-				"category": "GENERAL"
-			}
-		},
-		"relationships": {
-			"direct-parent": {"links": {"relationship-record": "https://api.gleif.org/api/v1/lei-records/LEI010/direct-parent-relationship"}},
-			"branches": {"links": {"related": "https://api.gleif.org/api/v1/lei-records/LEI010/branches"}}
-		}
-	}`
-	indirectSubJSON := `{
-		"id": "LEI020",
-		"attributes": {
-			"entity": {
-				"legalName": {"name": "Acme Grandchild GmbH"},
-				"otherNames": [{"name": "Acme DE"}],
-				"headquartersAddress": {"city": "Munich", "country": "DE", "postalCode": "80331"},
-				"jurisdiction": "DE",
-				"status": "ACTIVE",
-				"category": "GENERAL"
-			}
-		}
-	}`
-	directBranchJSON := `{
-		"id": "LEI015",
-		"attributes": {
-			"entity": {
-				"legalName": {"name": "Acme US UK Branch"},
-				"legalAddress": {"country": "GB"},
-				"jurisdiction": "GB",
-				"status": "ACTIVE",
-				"category": "BRANCH"
-			}
-		}
-	}`
-
-	t.Run("top candidate (rank 0)", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case strings.HasPrefix(r.URL.Path, "/fuzzycompletions"):
-				_, _ = w.Write(gleifFuzzyResp("LEI001"))
-			case r.URL.Path == "/lei-records/LEI001":
-				_, _ = w.Write(gleifRawRecordResp(primaryJSON))
-			case r.URL.Path == "/lei-records/LEI001/direct-children":
-				_, _ = w.Write(gleifRawPageResp(1, 1, 1, directSubJSON))
-			case r.URL.Path == "/lei-records/LEI001/ultimate-children":
-				_, _ = w.Write(gleifRawPageResp(1, 1, 4, primaryJSON, directSubJSON, indirectSubJSON, indirectSubJSON))
-			case r.URL.Path == "/lei-records/LEI010/branches":
-				_, _ = w.Write(gleifRawPageResp(1, 1, 1, directBranchJSON))
-			case strings.HasSuffix(r.URL.Path, "/branches"):
-				assert.Failf(t, "unexpected branches request", "unexpected branches request: %s", r.URL.Path)
-				http.NotFound(w, r)
-			case r.URL.Path == "/lei-records":
-				_, _ = w.Write(gleifSearchResp(0))
-			default:
-				http.NotFound(w, r)
-			}
-		}))
-		defer srv.Close()
-
-		p := newGLEIFPlugin(srv.URL)
-		findings, err := p.Run(context.Background(), plugins.Input{OrgName: "Acme Global Holdings"})
-		require.NoError(t, err)
-		require.Len(t, findings, 4, "expected primary, direct subsidiary, indirect ultimate subsidiary, and direct subsidiary branch without duplicates")
-
-		names := gleifFindingsByValue(findings)
-		assert.Contains(t, names, "Acme Global Holdings")
-
-		direct, ok := names["Acme US Inc"]
-		require.True(t, ok, "expected direct subsidiary finding")
-		assert.Equal(t, "Acme Global Holdings", direct.Data["corporate_parent"])
-		assert.Equal(t, plugins.ConfidenceHigh, plugins.TotalConfidence(direct))
-		assert.False(t, plugins.NeedsReview(direct))
-		require.Len(t, direct.Confidences, 2)
-		assert.Equal(t, 15, direct.Confidences[0].Score)
-		assert.Equal(t, 50, direct.Confidences[1].Score)
-		assert.Contains(t, direct.Confidences[1].Justification, "direct subsidiary")
-
-		branch, ok := names["Acme US UK Branch"]
-		require.True(t, ok, "expected direct subsidiary branch finding")
-		assert.Equal(t, "Acme US Inc", branch.Data["corporate_parent"])
-		assert.Equal(t, plugins.ConfidenceHigh, plugins.TotalConfidence(branch))
-		assert.False(t, plugins.NeedsReview(branch))
-
-		indirect, ok := names["Acme Grandchild GmbH"]
-		require.True(t, ok, "expected indirect ultimate subsidiary finding")
-		assert.Equal(t, plugins.FindingPreseed, indirect.Type)
-		assert.Equal(t, "gleif", indirect.Source)
-		assert.Equal(t, "LEI020", indirect.Data["lei"])
-		assert.Equal(t, "https://search.gleif.org/#/record/LEI020", indirect.Data["external_reference"])
-		assert.Equal(t, "DE", indirect.Data["country"])
-		assert.Equal(t, "Munich", indirect.Data["city"])
-		assert.Equal(t, "80331", indirect.Data["postal_code"])
-		assert.Equal(t, []string{"Acme DE"}, indirect.Data["alternate_names"])
-		assert.NotContains(t, indirect.Data, "corporate_parent")
-		require.Len(t, indirect.Confidences, 2)
-		assert.Equal(t, 15, indirect.Confidences[0].Score)
-		assert.Equal(t, 40, indirect.Confidences[1].Score)
-		assert.Contains(t, indirect.Confidences[1].Justification, "ultimate (indirect) subsidiary")
-		assert.Contains(t, indirect.Confidences[1].Justification, "Acme Global Holdings")
-		assert.Equal(t, 55, plugins.TotalConfidence(indirect))
-		assert.True(t, plugins.NeedsReview(indirect))
-	})
-
-	t.Run("lower-ranked candidate (rank 1)", func(t *testing.T) {
-		leaf := makeLEI("LEI_LEAF", "Acme Leaf LLC", "US", false)
-
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case strings.HasPrefix(r.URL.Path, "/fuzzycompletions"):
-				_, _ = w.Write(gleifFuzzyMultiResp("LEI_LEAF", "LEI001"))
-			case r.URL.Path == "/lei-records/LEI_LEAF":
-				_, _ = w.Write(gleifRecordResp(leaf))
-			case r.URL.Path == "/lei-records/LEI_LEAF/direct-children":
-				_, _ = w.Write(gleifChildrenResp(1, 1))
-			case r.URL.Path == "/lei-records/LEI001":
-				_, _ = w.Write(gleifRawRecordResp(primaryJSON))
-			case r.URL.Path == "/lei-records/LEI001/direct-children":
-				_, _ = w.Write(gleifChildrenResp(1, 1))
-			case r.URL.Path == "/lei-records/LEI001/ultimate-children":
-				_, _ = w.Write(gleifRawPageResp(1, 1, 1, indirectSubJSON))
-			case r.URL.Path == "/lei-records":
-				_, _ = w.Write(gleifSearchResp(0))
-			default:
-				http.NotFound(w, r)
-			}
-		}))
-		defer srv.Close()
-
-		p := newGLEIFPlugin(srv.URL)
-		findings, err := p.Run(context.Background(), plugins.Input{OrgName: "Acme Global Holdings"})
-		require.NoError(t, err)
-
-		names := gleifFindingsByValue(findings)
-		indirect, ok := names["Acme Grandchild GmbH"]
-		require.True(t, ok, "expected indirect ultimate subsidiary finding for rank 1 candidate")
-		require.Len(t, indirect.Confidences, 2)
-		assert.Equal(t, 10, indirect.Confidences[0].Score)
-		assert.Equal(t, 40, indirect.Confidences[1].Score)
-		assert.Equal(t, 50, plugins.TotalConfidence(indirect))
-		assert.True(t, plugins.NeedsReview(indirect))
-		assert.NotContains(t, indirect.Data, "corporate_parent")
-	})
-}
-
-func TestGLEIFPlugin_Run_UltimateChildren_NotRequestedWithoutRelatedLink(t *testing.T) {
-	directChild := makeLEI("LEI010", "Acme Direct Sub", "US", true)
-	emptyRelatedPrimaryJSON := `{
-		"id": "LEI001",
-		"attributes": {
-			"entity": {
-				"legalName": {"name": "Acme Corp"},
-				"legalAddress": {"country": "US"},
-				"jurisdiction": "US",
-				"status": "ACTIVE",
-				"category": "GENERAL"
-			}
-		},
-		"relationships": {
-			"ultimate-children": {"links": {"related": ""}}
-		}
-	}`
-
-	tests := []struct {
-		name           string
-		primaryPayload []byte
-	}{
-		{
-			name:           "absent ultimate-children relationship",
-			primaryPayload: gleifRecordResp(makeLEI("LEI001", "Acme Corp", "US", false)),
-		},
-		{
-			name:           "empty related link",
-			primaryPayload: gleifRawRecordResp(emptyRelatedPrimaryJSON),
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			var ultimateCalls atomic.Int32
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				switch {
-				case strings.HasPrefix(r.URL.Path, "/fuzzycompletions"):
-					_, _ = w.Write(gleifFuzzyResp("LEI001"))
-				case r.URL.Path == "/lei-records/LEI001":
-					_, _ = w.Write(tc.primaryPayload)
-				case r.URL.Path == "/lei-records/LEI001/direct-children":
-					_, _ = w.Write(gleifChildrenResp(1, 1, directChild))
-				case strings.Contains(r.URL.Path, "/ultimate-children"):
-					ultimateCalls.Add(1)
-					assert.Failf(t, "unexpected ultimate-children request", "unexpected ultimate-children request: %s", r.URL.Path)
-					http.NotFound(w, r)
-				case r.URL.Path == "/lei-records":
-					_, _ = w.Write(gleifSearchResp(0))
-				default:
-					http.NotFound(w, r)
-				}
-			}))
-			defer srv.Close()
-
-			p := newGLEIFPlugin(srv.URL)
-			findings, err := p.Run(context.Background(), plugins.Input{OrgName: "Acme Corp"})
-			require.NoError(t, err)
-			assert.Equal(t, int32(0), ultimateCalls.Load())
-			assert.ElementsMatch(t, []string{"Acme Corp", "Acme Direct Sub"}, gleifFindingValues(findings))
-		})
-	}
-}
-
-func TestGLEIFPlugin_Run_UltimateChildren_FiltersInactiveBranchesAndFunds(t *testing.T) {
-	primaryJSON := `{
-		"id": "LEI001",
-		"attributes": {
-			"entity": {
-				"legalName": {"name": "Acme Global Holdings"},
-				"legalAddress": {"country": "US"},
-				"jurisdiction": "US",
-				"status": "ACTIVE",
-				"category": "GENERAL"
-			}
-		},
-		"relationships": {
-			"ultimate-children": {"links": {"related": "https://api.gleif.org/api/v1/lei-records/LEI001/ultimate-children"}}
-		}
-	}`
-
-	ultimateRecords := []string{
-		`{"id":"LEI020","attributes":{"entity":{"legalName":{"name":"Acme Active Sub Ltd"},"legalAddress":{"country":"GB"},"status":"ACTIVE","category":"GENERAL"}}}`,
+func TestGLEIFPlugin_Run_UltimateChildren_WireFormatAndFiltering(t *testing.T) {
+	// Pins all 6 raw wire JSON tags: category, direct-children, ultimate-children, head-office, fund-manager, branches.
+	ultimateRaw := `{"data":[` + strings.Join([]string{
+		`{"id":"LEI020","attributes":{"entity":{"legalName":{"name":"Acme Active Sub Ltd"},"legalAddress":{"country":"GB"},"status":"ACTIVE","category":"GENERAL"}},"relationships":{"branches":{"links":{"related":"https://api.gleif.org/api/v1/lei-records/LEI020/branches"}}}}`,
 		`{"id":"LEI021","attributes":{"entity":{"legalName":{"name":"Acme Inactive Ltd"},"legalAddress":{"country":"GB"},"status":"INACTIVE","category":"GENERAL"}}}`,
 		`{"id":"LEI022","attributes":{"entity":{"legalName":{"name":"Acme Null Status Ltd"},"legalAddress":{"country":"GB"},"status":"NULL","category":"GENERAL"}}}`,
 		`{"id":"LEI023","attributes":{"entity":{"legalName":{"name":"Acme Category Branch"},"legalAddress":{"country":"GB"},"status":"ACTIVE","category":"BRANCH"}}}`,
@@ -1779,708 +1589,300 @@ func TestGLEIFPlugin_Run_UltimateChildren_FiltersInactiveBranchesAndFunds(t *tes
 		`{"id":"LEI026","attributes":{"entity":{"legalName":{"name":"Acme FundManager Fund"},"legalAddress":{"country":"LU"},"status":"ACTIVE","category":"GENERAL"}},"relationships":{"fund-manager":{"links":{"relationship-record":"https://api.gleif.org/api/v1/lei-records/LEI026/fund-manager-relationship"}}}}`,
 		`{"id":"","attributes":{"entity":{"legalName":{"name":"Acme Missing ID"},"legalAddress":{"country":"GB"},"status":"ACTIVE","category":"GENERAL"}}}`,
 		`{"id":"LEI027","attributes":{"entity":{"legalName":{"name":""},"legalAddress":{"country":"GB"},"status":"ACTIVE","category":"GENERAL"}}}`,
-	}
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch {
-		case strings.HasPrefix(r.URL.Path, "/fuzzycompletions"):
-			_, _ = w.Write(gleifFuzzyResp("LEI001"))
-		case r.URL.Path == "/lei-records/LEI001":
-			_, _ = w.Write(gleifRawRecordResp(primaryJSON))
-		case r.URL.Path == "/lei-records/LEI001/direct-children":
+	}, ",") + `],"meta":{"pagination":{"currentPage":1,"lastPage":1,"total":9}}}`
+	srv := newGLEIFMockServer(t, map[string]http.HandlerFunc{
+		"/fuzzycompletions": jsonHandler(gleifFuzzyResp("LEI001")), "/lei-records/LEI001": jsonHandler([]byte(`{"data":{"id":"LEI001","attributes":{"entity":{"legalName":{"name":"Acme Global Holdings"},"legalAddress":{"country":"US"},"status":"ACTIVE","category":"GENERAL"}},"relationships":{"ultimate-children":{"links":{"related":"https://api.gleif.org/api/v1/lei-records/LEI001/ultimate-children"}}}}}`)),
+		"/lei-records/LEI001/direct-children": func(w http.ResponseWriter, r *http.Request) {
+			assert.NotEqual(t, "1", r.URL.Query().Get("page[size]"), "ultimate-children wire tag should skip probe")
 			_, _ = w.Write(gleifChildrenResp(1, 1))
-		case r.URL.Path == "/lei-records/LEI001/ultimate-children":
-			_, _ = w.Write(gleifRawPageResp(1, 1, len(ultimateRecords), ultimateRecords...))
-		case r.URL.Path == "/lei-records":
-			_, _ = w.Write(gleifSearchResp(0))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer srv.Close()
-
+		},
+		"/lei-records/LEI001/ultimate-children": jsonHandler([]byte(ultimateRaw)),
+		"/lei-records/LEI020/branches":          jsonHandler([]byte(`{"data":[{"id":"LEI030","attributes":{"entity":{"legalName":{"name":"Acme Active Sub Branch"},"legalAddress":{"country":"IE"},"status":"ACTIVE","category":"BRANCH"}}}],"meta":{"pagination":{"currentPage":1,"lastPage":1,"total":1}}}`)),
+		"*/branches":                            failRoute(t, "unexpected branches request"),
+		"/lei-records/LEI_DC":                   jsonHandler([]byte(`{"data":{"id":"LEI_DC","attributes":{"entity":{"legalName":{"name":"Acme DC Only"},"legalAddress":{"country":"US"},"status":"ACTIVE","category":"GENERAL"}},"relationships":{"direct-children":{"links":{"related":"https://api.gleif.org/api/v1/lei-records/LEI_DC/direct-children"}}}}}`)),
+		"/lei-records/LEI_DC/direct-children":   failRoute(t, "direct-children wire tag should skip probe"),
+	})
 	p := newGLEIFPlugin(srv.URL)
 	findings, err := p.Run(context.Background(), plugins.Input{OrgName: "Acme Global Holdings"})
 	require.NoError(t, err)
-
-	assert.ElementsMatch(t, []string{"Acme Global Holdings", "Acme Active Sub Ltd"}, gleifFindingValues(findings))
+	assert.ElementsMatch(t, []string{"Acme Global Holdings", "Acme Active Sub Ltd", "Acme Active Sub Branch"}, gleifFindingValues(findings))
 	names := gleifFindingsByValue(findings)
-	sub, ok := names["Acme Active Sub Ltd"]
-	require.True(t, ok)
-	assert.Equal(t, "LEI020", sub.Data["lei"])
-	assert.Equal(t, 55, plugins.TotalConfidence(sub))
-	assert.True(t, plugins.NeedsReview(sub))
-	assert.NotContains(t, sub.Data, "corporate_parent")
+	assert.Equal(t, "LEI020", assertGLEIFFinding(t, names, "Acme Active Sub Ltd", "", 15, 40, true).Data["lei"])
+	assertGLEIFFinding(t, names, "Acme Active Sub Branch", "Acme Active Sub Ltd", 15, 40, true)
+	dcRec, err := p.getRecord(context.Background(), "LEI_DC")
+	require.NoError(t, err)
+	assert.True(t, p.hasChildren(context.Background(), dcRec))
+}
+
+func TestGLEIFPlugin_Run_UltimateChildren_DirectAndIndirectDeduplication(t *testing.T) {
+	primary := withUltimateChildrenLink(makeLEI("LEI001", "Acme Global Holdings", "US", false))
+	directSub := withBranchesLink(makeLEI("LEI010", "Acme US Inc", "US", true))
+	indirectSub := makeLEI("LEI020", "Acme Grandchild GmbH", "DE", false)
+	indirectSub.Attributes.Entity.OtherNames = []leiLegalName{{Name: "Acme DE"}}
+	indirectSub.Attributes.Entity.HeadquartersAddress = leiAddress{City: "Munich", Country: "DE", PostalCode: "80331"}
+	directBranch := makeLEI("LEI015", "Acme US UK Branch", "GB", false)
+	directBranch.Attributes.Entity.Category = "BRANCH"
+
+	t.Run("top candidate (rank 0)", func(t *testing.T) {
+		findings, names := runGLEIFPrimary(t, primary, map[string]http.HandlerFunc{
+			"/lei-records/LEI001/direct-children": jsonHandler(gleifChildrenResp(1, 1, directSub)), "/lei-records/LEI001/ultimate-children": jsonHandler(gleifChildrenResp(1, 1, primary, directSub, indirectSub, indirectSub)),
+			"/lei-records/LEI010/branches": jsonHandler(gleifChildrenResp(1, 1, directBranch)), "*/branches": failRoute(t, "unexpected branches request"),
+		})
+		require.Len(t, findings, 4)
+		assert.Contains(t, names, "Acme Global Holdings")
+		assertGLEIFFinding(t, names, "Acme US Inc", "Acme Global Holdings", 15, 50, false, "direct subsidiary")
+		assertGLEIFFinding(t, names, "Acme US UK Branch", "Acme US Inc", 15, 50, false)
+		indirect := assertGLEIFFinding(t, names, "Acme Grandchild GmbH", "", 15, 40, true, "ultimate (indirect) subsidiary", "Acme Global Holdings")
+		assert.Equal(t, plugins.FindingPreseed, indirect.Type)
+		assert.Equal(t, "gleif", indirect.Source)
+		for k, want := range map[string]any{"lei": "LEI020", "external_reference": "https://search.gleif.org/#/record/LEI020", "country": "DE", "city": "Munich", "postal_code": "80331", "alternate_names": []string{"Acme DE"}} {
+			assert.Equal(t, want, indirect.Data[k], "data[%s]", k)
+		}
+	})
+	t.Run("lower-ranked candidate (rank 1)", func(t *testing.T) {
+		_, names := runGLEIFPrimary(t, primary, map[string]http.HandlerFunc{
+			"/fuzzycompletions": jsonHandler(gleifFuzzyMultiResp("LEI_LEAF", "LEI001")), "/lei-records/LEI_LEAF": jsonHandler(gleifRecordResp(makeLEI("LEI_LEAF", "Acme Leaf LLC", "US", false))),
+			"/lei-records/LEI_LEAF/direct-children": jsonHandler(gleifChildrenResp(1, 1)), "/lei-records/LEI001/ultimate-children": jsonHandler(gleifChildrenResp(1, 1, indirectSub)),
+		})
+		assert.NotContains(t, names, "Acme Leaf LLC")
+		assertGLEIFFinding(t, names, "Acme Grandchild GmbH", "", 10, 40, true)
+	})
+}
+
+func TestGLEIFPlugin_Run_UltimateChildren_NotRequestedWithoutRelatedLink(t *testing.T) {
+	emptyRel := makeLEI("LEI001", "Acme Corp", "US", false)
+	emptyRel.Relationships.UltimateChildren.Links = map[string]string{"related": ""}
+	for _, tc := range []struct {
+		name    string
+		primary leiRecord
+	}{
+		{"absent ultimate-children relationship", makeLEI("LEI001", "Acme Corp", "US", false)},
+		{"empty related link", emptyRel},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var ultimateCalls atomic.Int32
+			findings, _ := runGLEIFPrimary(t, tc.primary, map[string]http.HandlerFunc{
+				"/lei-records/LEI001/direct-children": jsonHandler(gleifChildrenResp(1, 1, makeLEI("LEI010", "Acme Direct Sub", "US", true))),
+				"*/ultimate-children": func(w http.ResponseWriter, r *http.Request) {
+					ultimateCalls.Add(1)
+					failRoute(t, "unexpected ultimate-children request")(w, r)
+				},
+			})
+			assert.Equal(t, int32(0), ultimateCalls.Load())
+			assert.ElementsMatch(t, []string{"Acme Corp", "Acme Direct Sub"}, gleifFindingValues(findings))
+		})
+	}
 }
 
 func TestGLEIFPlugin_Run_UltimateSubsidiaryBranchCappedAtHostConfidence(t *testing.T) {
-	primaryJSON := `{
-		"id": "LEI001",
-		"attributes": {
-			"entity": {
-				"legalName": {"name": "Acme Global Holdings"},
-				"legalAddress": {"country": "US"},
-				"jurisdiction": "US",
-				"status": "ACTIVE",
-				"category": "GENERAL"
-			}
-		},
-		"relationships": {
-			"ultimate-children": {"links": {"related": "https://api.gleif.org/api/v1/lei-records/LEI001/ultimate-children"}}
-		}
-	}`
-	indirectSubJSON := `{
-		"id": "LEI020",
-		"attributes": {
-			"entity": {
-				"legalName": {"name": "Acme Grandchild AB"},
-				"legalAddress": {"country": "SE"},
-				"jurisdiction": "SE",
-				"status": "ACTIVE",
-				"category": "GENERAL"
-			}
-		},
-		"relationships": {
-			"branches": {"links": {"related": "https://api.gleif.org/api/v1/lei-records/LEI020/branches"}}
-		}
-	}`
-	indirectBranchJSON := `{
-		"id": "LEI030",
-		"attributes": {
-			"entity": {
-				"legalName": {"name": "Acme Grandchild Finland Branch"},
-				"legalAddress": {"country": "FI"},
-				"jurisdiction": "FI",
-				"status": "ACTIVE",
-				"category": "BRANCH"
-			}
-		},
-		"relationships": {
-			"head-office": {"links": {"relationship-record": "https://api.gleif.org/api/v1/lei-records/LEI030/head-office-relationship"}}
-		}
-	}`
-	closedBranchJSON := `{
-		"id": "LEI031",
-		"attributes": {
-			"entity": {
-				"legalName": {"name": "Acme Grandchild Closed Branch"},
-				"legalAddress": {"country": "NO"},
-				"jurisdiction": "NO",
-				"status": "INACTIVE",
-				"category": "BRANCH"
-			}
-		}
-	}`
-	leaf := makeLEI("LEI_LEAF", "Acme Leaf LLC", "US", false)
-
-	tests := []struct {
+	primary := withUltimateChildrenLink(makeLEI("LEI001", "Acme Global Holdings", "US", false))
+	indirectSub := withBranchesLink(makeLEI("LEI020", "Acme Grandchild AB", "SE", false))
+	indirectBranch := makeLEI("LEI030", "Acme Grandchild Finland Branch", "FI", false)
+	indirectBranch.Attributes.Entity.Category = "BRANCH"
+	indirectBranch.Relationships.HeadOffice.Links = map[string]string{"relationship-record": "https://api.gleif.org/..."}
+	closedBranch := makeLEI("LEI031", "Acme Grandchild Closed Branch", "NO", false)
+	closedBranch.Attributes.Entity.Category, closedBranch.Attributes.Entity.Status = "BRANCH", "INACTIVE"
+	for _, tc := range []struct {
 		name         string
 		fuzzyLEIs    []string
 		wantResScore int
-		wantTotal    int
 	}{
-		{
-			name:         "rank 0 host and branch score 55",
-			fuzzyLEIs:    []string{"LEI001"},
-			wantResScore: 15,
-			wantTotal:    55,
-		},
-		{
-			name:         "rank 1 host and branch score 50",
-			fuzzyLEIs:    []string{"LEI_LEAF", "LEI001"},
-			wantResScore: 10,
-			wantTotal:    50,
-		},
-	}
-
-	for _, tc := range tests {
+		{"rank 0 host and branch score 55", []string{"LEI001"}, 15},
+		{"rank 1 host and branch score 50", []string{"LEI_LEAF", "LEI001"}, 10},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				switch {
-				case strings.HasPrefix(r.URL.Path, "/fuzzycompletions"):
-					_, _ = w.Write(gleifFuzzyMultiResp(tc.fuzzyLEIs...))
-				case r.URL.Path == "/lei-records/LEI_LEAF":
-					_, _ = w.Write(gleifRecordResp(leaf))
-				case r.URL.Path == "/lei-records/LEI_LEAF/direct-children":
-					_, _ = w.Write(gleifChildrenResp(1, 1))
-				case r.URL.Path == "/lei-records/LEI001":
-					_, _ = w.Write(gleifRawRecordResp(primaryJSON))
-				case r.URL.Path == "/lei-records/LEI001/direct-children":
-					_, _ = w.Write(gleifChildrenResp(1, 1))
-				case r.URL.Path == "/lei-records/LEI001/ultimate-children":
-					_, _ = w.Write(gleifRawPageResp(1, 1, 2, indirectSubJSON, indirectBranchJSON))
-				case r.URL.Path == "/lei-records/LEI020/branches":
-					_, _ = w.Write(gleifRawPageResp(1, 1, 2, indirectBranchJSON, closedBranchJSON))
-				case strings.HasSuffix(r.URL.Path, "/branches"):
-					assert.Failf(t, "unexpected branches request", "unexpected branches request: %s", r.URL.Path)
-					http.NotFound(w, r)
-				case r.URL.Path == "/lei-records":
-					_, _ = w.Write(gleifSearchResp(0))
-				default:
-					http.NotFound(w, r)
-				}
-			}))
-			defer srv.Close()
-
-			p := newGLEIFPlugin(srv.URL)
-			findings, err := p.Run(context.Background(), plugins.Input{OrgName: "Acme Global Holdings"})
-			require.NoError(t, err)
-
-			names := gleifFindingsByValue(findings)
-
-			sub, ok := names["Acme Grandchild AB"]
-			require.True(t, ok, "expected indirect ultimate subsidiary finding")
-			assert.Equal(t, tc.wantTotal, plugins.TotalConfidence(sub))
-			assert.True(t, plugins.NeedsReview(sub))
-			assert.NotContains(t, sub.Data, "corporate_parent")
-
-			branch, ok := names["Acme Grandchild Finland Branch"]
-			require.True(t, ok, "expected branch of ultimate subsidiary finding")
-			assert.Equal(t, "Acme Grandchild AB", branch.Data["corporate_parent"])
-			require.Len(t, branch.Confidences, 2)
-			assert.Equal(t, tc.wantResScore, branch.Confidences[0].Score)
-			assert.Equal(t, 40, branch.Confidences[1].Score)
-			assert.Equal(t, tc.wantTotal, plugins.TotalConfidence(branch))
+			_, names := runGLEIFPrimary(t, primary, map[string]http.HandlerFunc{
+				"/fuzzycompletions": jsonHandler(gleifFuzzyMultiResp(tc.fuzzyLEIs...)), "/lei-records/LEI_LEAF": jsonHandler(gleifRecordResp(makeLEI("LEI_LEAF", "Acme Leaf LLC", "US", false))),
+				"/lei-records/LEI_LEAF/direct-children": jsonHandler(gleifChildrenResp(1, 1)), "/lei-records/LEI001/ultimate-children": jsonHandler(gleifChildrenResp(1, 1, indirectSub, indirectBranch)),
+				"/lei-records/LEI020/branches": jsonHandler(gleifChildrenResp(1, 1, indirectBranch, closedBranch)), "*/branches": failRoute(t, "unexpected branches request"),
+			})
+			sub := assertGLEIFFinding(t, names, "Acme Grandchild AB", "", tc.wantResScore, 40, true)
+			branch := assertGLEIFFinding(t, names, "Acme Grandchild Finland Branch", "Acme Grandchild AB", tc.wantResScore, 40, true, "international branch of ultimate subsidiary", "Acme Grandchild AB")
 			assert.LessOrEqual(t, plugins.TotalConfidence(branch), plugins.TotalConfidence(sub))
-			assert.True(t, plugins.NeedsReview(branch))
-			assert.Contains(t, branch.Confidences[1].Justification, "international branch of ultimate subsidiary")
-			assert.Contains(t, branch.Confidences[1].Justification, "Acme Grandchild AB")
-
 			assert.NotContains(t, names, "Acme Grandchild Closed Branch")
 		})
 	}
 }
 
 func TestGLEIFPlugin_Run_ParentLEIsQueryDirectChildrenOnly(t *testing.T) {
-	primaryJSON := `{
-		"id": "LEI001",
-		"attributes": {
-			"entity": {
-				"legalName": {"name": "Acme US"},
-				"legalAddress": {"country": "US"},
-				"jurisdiction": "US",
-				"status": "ACTIVE",
-				"category": "GENERAL"
-			}
-		},
-		"relationships": {
-			"direct-parent": {"links": {"relationship-record": "https://api.gleif.org/api/v1/lei-records/LEI001/direct-parent-relationship"}},
-			"ultimate-parent": {"links": {"relationship-record": "https://api.gleif.org/api/v1/lei-records/LEI001/ultimate-parent-relationship"}},
-			"ultimate-children": {"links": {"related": "https://api.gleif.org/api/v1/lei-records/LEI001/ultimate-children"}}
-		}
-	}`
-	directParentJSON := `{
-		"id": "LEI_DP",
-		"attributes": {
-			"entity": {
-				"legalName": {"name": "Acme Holdings"},
-				"legalAddress": {"country": "US"},
-				"jurisdiction": "US",
-				"status": "ACTIVE",
-				"category": "GENERAL"
-			}
-		},
-		"relationships": {
-			"direct-parent": {"links": {"relationship-record": "https://api.gleif.org/api/v1/lei-records/LEI_DP/direct-parent-relationship"}},
-			"ultimate-children": {"links": {"related": "https://api.gleif.org/api/v1/lei-records/LEI_DP/ultimate-children"}}
-		}
-	}`
-	ultimateParentJSON := `{
-		"id": "LEI_UP",
-		"attributes": {
-			"entity": {
-				"legalName": {"name": "Global Corp"},
-				"legalAddress": {"country": "US"},
-				"jurisdiction": "US",
-				"status": "ACTIVE",
-				"category": "GENERAL"
-			}
-		},
-		"relationships": {
-			"ultimate-children": {"links": {"related": "https://api.gleif.org/api/v1/lei-records/LEI_UP/ultimate-children"}}
-		}
-	}`
-	grandchildJSON := `{
-		"id": "LEI020",
-		"attributes": {
-			"entity": {
-				"legalName": {"name": "Acme US Grandchild"},
-				"legalAddress": {"country": "US"},
-				"jurisdiction": "US",
-				"status": "ACTIVE",
-				"category": "GENERAL"
-			}
-		}
-	}`
-	directSibling := makeLEI("LEI010", "Acme EU", "DE", true)
-	ultimateSibling := makeLEI("LEI030", "Beta Holdings", "GB", true)
-
+	primary := withUltimateChildrenLink(makeLEI("LEI001", "Acme US", "US", true))
 	var mu sync.Mutex
-	var directPaths []string
-	var ultimatePaths []string
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if strings.HasSuffix(r.URL.Path, "/direct-children") {
+	var directPaths, ultimatePaths []string
+	recordPath := func(dst *[]string, recs ...leiRecord) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
 			mu.Lock()
-			directPaths = append(directPaths, r.URL.Path)
+			*dst = append(*dst, r.URL.Path)
 			mu.Unlock()
+			_, _ = w.Write(gleifChildrenResp(1, 1, recs...))
 		}
-		if strings.HasSuffix(r.URL.Path, "/ultimate-children") {
-			mu.Lock()
-			ultimatePaths = append(ultimatePaths, r.URL.Path)
-			mu.Unlock()
-		}
-
-		switch {
-		case strings.HasPrefix(r.URL.Path, "/fuzzycompletions"):
-			_, _ = w.Write(gleifFuzzyResp("LEI001"))
-		case r.URL.Path == "/lei-records/LEI001":
-			_, _ = w.Write(gleifRawRecordResp(primaryJSON))
-		case r.URL.Path == "/lei-records/LEI001/direct-parent-relationship":
-			_, _ = w.Write(gleifRelationshipResp("LEI_DP"))
-		case r.URL.Path == "/lei-records/LEI001/ultimate-parent-relationship":
-			_, _ = w.Write(gleifRelationshipResp("LEI_UP"))
-		case r.URL.Path == "/lei-records/LEI_DP":
-			_, _ = w.Write(gleifRawRecordResp(directParentJSON))
-		case r.URL.Path == "/lei-records/LEI_UP":
-			_, _ = w.Write(gleifRawRecordResp(ultimateParentJSON))
-		case r.URL.Path == "/lei-records/LEI001/direct-children":
-			_, _ = w.Write(gleifChildrenResp(1, 1))
-		case r.URL.Path == "/lei-records/LEI001/ultimate-children":
-			_, _ = w.Write(gleifRawPageResp(1, 1, 1, grandchildJSON))
-		case r.URL.Path == "/lei-records/LEI_DP/direct-children":
-			_, _ = w.Write(gleifChildrenResp(1, 1, directSibling))
-		case r.URL.Path == "/lei-records/LEI_UP/direct-children":
-			_, _ = w.Write(gleifChildrenResp(1, 1, ultimateSibling))
-		case r.URL.Path == "/lei-records/LEI_DP/ultimate-children" || r.URL.Path == "/lei-records/LEI_UP/ultimate-children":
-			assert.Failf(t, "parent ultimate-children must not be queried", "unexpected parent ultimate-children request: %s", r.URL.Path)
-			http.NotFound(w, r)
-		case r.URL.Path == "/lei-records":
-			_, _ = w.Write(gleifSearchResp(0))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer srv.Close()
-
-	p := newGLEIFPlugin(srv.URL)
-	findings, err := p.Run(context.Background(), plugins.Input{OrgName: "Acme US"})
-	require.NoError(t, err)
-
-	mu.Lock()
-	gotDirectPaths := append([]string(nil), directPaths...)
-	gotUltimatePaths := append([]string(nil), ultimatePaths...)
-	mu.Unlock()
-
-	assert.Equal(t, []string{"/lei-records/LEI001/ultimate-children"}, gotUltimatePaths)
-	assert.NotContains(t, gotUltimatePaths, "/lei-records/LEI_DP/ultimate-children")
-	assert.NotContains(t, gotUltimatePaths, "/lei-records/LEI_UP/ultimate-children")
-	assert.Contains(t, gotDirectPaths, "/lei-records/LEI_DP/direct-children")
-	assert.Contains(t, gotDirectPaths, "/lei-records/LEI_UP/direct-children")
-
-	names := gleifFindingsByValue(findings)
-	assert.Contains(t, names, "Acme US Grandchild")
-	assert.Contains(t, names, "Acme EU")
-	assert.Contains(t, names, "Beta Holdings")
+	}
+	findings, _ := runGLEIFPrimary(t, primary, map[string]http.HandlerFunc{
+		"/lei-records/LEI001/direct-parent-relationship": jsonHandler(gleifRelationshipResp("LEI_DP")), "/lei-records/LEI001/ultimate-parent-relationship": jsonHandler(gleifRelationshipResp("LEI_UP")),
+		"/lei-records/LEI_DP": jsonHandler(gleifRecordResp(withUltimateChildrenLink(makeLEI("LEI_DP", "Acme Holdings", "US", true)))), "/lei-records/LEI_UP": jsonHandler(gleifRecordResp(withUltimateChildrenLink(makeLEI("LEI_UP", "Global Corp", "US", false)))),
+		"/lei-records/LEI001/direct-children": recordPath(&directPaths), "/lei-records/LEI_DP/direct-children": recordPath(&directPaths, makeLEI("LEI010", "Acme EU", "DE", true)),
+		"/lei-records/LEI_UP/direct-children": recordPath(&directPaths, makeLEI("LEI030", "Beta Holdings", "GB", true)), "/lei-records/LEI001/ultimate-children": recordPath(&ultimatePaths, makeLEI("LEI020", "Acme US Grandchild", "US", false)),
+		"*/ultimate-children": failRoute(t, "parent ultimate-children must not be queried"),
+	})
+	assert.Equal(t, []string{"/lei-records/LEI001/ultimate-children"}, ultimatePaths)
+	assert.Subset(t, directPaths, []string{"/lei-records/LEI_DP/direct-children", "/lei-records/LEI_UP/direct-children"})
+	assert.Subset(t, gleifFindingValues(findings), []string{"Acme US Grandchild", "Acme EU", "Beta Holdings"})
 }
 
 func TestGLEIFPlugin_ResolveEntity_HasChildrenLinkOptimization(t *testing.T) {
-	t.Run("ultimate-children link accepts entity with zero direct-children and zero probe calls", func(t *testing.T) {
-		primaryJSON := `{
-			"id": "LEI001",
-			"attributes": {
-				"entity": {
-					"legalName": {"name": "OPENBET TECHNOLOGIES LIMITED"},
-					"legalAddress": {"country": "GB"},
-					"jurisdiction": "GB",
-					"status": "ACTIVE",
-					"category": "GENERAL"
-				}
-			},
-			"relationships": {
-				"ultimate-children": {"links": {"related": "https://api.gleif.org/api/v1/lei-records/LEI001/ultimate-children"}}
+	countProbe := func(calls *atomic.Int32, recs ...leiRecord) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("page[size]") == "1" {
+				calls.Add(1)
 			}
-		}`
-		indirectSubJSON := `{
-			"id": "LEI020",
-			"attributes": {
-				"entity": {
-					"legalName": {"name": "OpenBet Hellas S.A."},
-					"legalAddress": {"country": "GR"},
-					"jurisdiction": "GR",
-					"status": "ACTIVE",
-					"category": "GENERAL"
-				}
-			}
-		}`
-
-		var probeCalls atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case strings.HasPrefix(r.URL.Path, "/fuzzycompletions"):
-				_, _ = w.Write(gleifFuzzyResp("LEI001"))
-			case r.URL.Path == "/lei-records/LEI001":
-				_, _ = w.Write(gleifRawRecordResp(primaryJSON))
-			case r.URL.Path == "/lei-records/LEI001/direct-children":
-				if r.URL.Query().Get("page[size]") == "1" {
-					probeCalls.Add(1)
-				}
-				_, _ = w.Write(gleifChildrenResp(1, 1))
-			case r.URL.Path == "/lei-records/LEI001/ultimate-children":
-				_, _ = w.Write(gleifRawPageResp(1, 1, 1, indirectSubJSON))
-			case r.URL.Path == "/lei-records":
-				_, _ = w.Write(gleifSearchResp(0))
-			default:
-				http.NotFound(w, r)
-			}
-		}))
-		defer srv.Close()
-
-		p := newGLEIFPlugin(srv.URL)
-		findings, err := p.Run(context.Background(), plugins.Input{OrgName: "OPENBET TECHNOLOGIES LIMITED"})
-		require.NoError(t, err)
-
-		assert.Equal(t, int32(0), probeCalls.Load(), "ultimate-children link should accept entity without page[size]=1 probe")
-		values := gleifFindingValues(findings)
-		assert.Contains(t, values, "OPENBET TECHNOLOGIES LIMITED")
-		assert.Contains(t, values, "OpenBet Hellas S.A.")
-	})
-
-	t.Run("direct-children link accepts entity with zero probe calls", func(t *testing.T) {
-		primaryJSON := `{
-			"id": "LEI001",
-			"attributes": {
-				"entity": {
-					"legalName": {"name": "Acme Parent Corp"},
-					"legalAddress": {"country": "US"},
-					"jurisdiction": "US",
-					"status": "ACTIVE",
-					"category": "GENERAL"
-				}
-			},
-			"relationships": {
-				"direct-children": {"links": {"related": "https://api.gleif.org/api/v1/lei-records/LEI001/direct-children"}}
-			}
-		}`
-		childA := makeLEI("LEI010", "Acme Direct Sub", "US", true)
-
-		var probeCalls atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case strings.HasPrefix(r.URL.Path, "/fuzzycompletions"):
-				_, _ = w.Write(gleifFuzzyResp("LEI001"))
-			case r.URL.Path == "/lei-records/LEI001":
-				_, _ = w.Write(gleifRawRecordResp(primaryJSON))
-			case r.URL.Path == "/lei-records/LEI001/direct-children":
-				if r.URL.Query().Get("page[size]") == "1" {
-					probeCalls.Add(1)
-				}
-				_, _ = w.Write(gleifChildrenResp(1, 1, childA))
-			case r.URL.Path == "/lei-records":
-				_, _ = w.Write(gleifSearchResp(0))
-			default:
-				http.NotFound(w, r)
-			}
-		}))
-		defer srv.Close()
-
-		p := newGLEIFPlugin(srv.URL)
-		findings, err := p.Run(context.Background(), plugins.Input{OrgName: "Acme Parent Corp"})
-		require.NoError(t, err)
-
-		assert.Equal(t, int32(0), probeCalls.Load(), "direct-children link should accept entity without page[size]=1 probe")
-		values := gleifFindingValues(findings)
-		assert.Contains(t, values, "Acme Parent Corp")
-		assert.Contains(t, values, "Acme Direct Sub")
-	})
-
+			_, _ = w.Write(gleifChildrenResp(1, 1, recs...))
+		}
+	}
+	for _, tc := range []struct {
+		name        string
+		primary     leiRecord
+		direct, ult []leiRecord
+		wantSub     string
+	}{
+		{"ultimate-children link accepts entity with zero direct-children and zero probe calls", withUltimateChildrenLink(makeLEI("LEI001", "OPENBET TECHNOLOGIES LIMITED", "GB", false)), nil, []leiRecord{makeLEI("LEI020", "OpenBet Hellas S.A.", "GR", false)}, "OpenBet Hellas S.A."},
+		{"direct-children link accepts entity with zero probe calls", withDirectChildrenLink(makeLEI("LEI001", "Acme Parent Corp", "US", false)), []leiRecord{makeLEI("LEI010", "Acme Direct Sub", "US", true)}, nil, "Acme Direct Sub"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var probes atomic.Int32
+			findings, _ := runGLEIFPrimary(t, tc.primary, map[string]http.HandlerFunc{"/lei-records/LEI001/direct-children": countProbe(&probes, tc.direct...), "/lei-records/LEI001/ultimate-children": jsonHandler(gleifChildrenResp(1, 1, tc.ult...))})
+			assert.Equal(t, int32(0), probes.Load())
+			assert.Subset(t, gleifFindingValues(findings), []string{tc.primary.Attributes.Entity.LegalName.Name, tc.wantSub})
+		})
+	}
 	t.Run("legacy fixture without relationship links falls back to direct-children probe", func(t *testing.T) {
-		emptyLeaf := makeLEI("LEI_EMPTY", "Acme Empty Leaf", "US", false)
-		legacyParent := makeLEI("LEI_LEGACY", "Acme Legacy Parent", "US", false)
-		childA := makeLEI("LEI010", "Acme Legacy Sub", "US", true)
-
-		var probeCalls atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case strings.HasPrefix(r.URL.Path, "/fuzzycompletions"):
-				_, _ = w.Write(gleifFuzzyMultiResp("LEI_EMPTY", "LEI_LEGACY"))
-			case r.URL.Path == "/lei-records/LEI_EMPTY":
-				_, _ = w.Write(gleifRecordResp(emptyLeaf))
-			case r.URL.Path == "/lei-records/LEI_LEGACY":
-				_, _ = w.Write(gleifRecordResp(legacyParent))
-			case r.URL.Path == "/lei-records/LEI_EMPTY/direct-children":
-				if r.URL.Query().Get("page[size]") == "1" {
-					probeCalls.Add(1)
-				}
-				_, _ = w.Write(gleifChildrenResp(1, 1))
-			case r.URL.Path == "/lei-records/LEI_LEGACY/direct-children":
-				if r.URL.Query().Get("page[size]") == "1" {
-					probeCalls.Add(1)
-				}
-				_, _ = w.Write(gleifChildrenResp(1, 1, childA))
-			case r.URL.Path == "/lei-records":
-				_, _ = w.Write(gleifSearchResp(0))
-			default:
-				http.NotFound(w, r)
-			}
-		}))
-		defer srv.Close()
-
-		p := newGLEIFPlugin(srv.URL)
-		findings, err := p.Run(context.Background(), plugins.Input{OrgName: "Acme Legacy Parent"})
-		require.NoError(t, err)
-
-		assert.Equal(t, int32(2), probeCalls.Load(), "legacy fixtures without children links should fall back to direct-children probe")
-		names := gleifFindingsByValue(findings)
+		var probes atomic.Int32
+		_, names := runGLEIFPrimary(t, makeLEI("LEI_LEGACY", "Acme Legacy Parent", "US", false), map[string]http.HandlerFunc{
+			"/fuzzycompletions": jsonHandler(gleifFuzzyMultiResp("LEI_EMPTY", "LEI_LEGACY")), "/lei-records/LEI_EMPTY": jsonHandler(gleifRecordResp(makeLEI("LEI_EMPTY", "Acme Empty Leaf", "US", false))),
+			"/lei-records/LEI_EMPTY/direct-children": countProbe(&probes), "/lei-records/LEI_LEGACY/direct-children": countProbe(&probes, makeLEI("LEI010", "Acme Legacy Sub", "US", true)),
+		})
+		assert.Equal(t, int32(2), probes.Load())
 		assert.NotContains(t, names, "Acme Empty Leaf")
 		assert.Contains(t, names, "Acme Legacy Parent")
-
-		got, ok := names["Acme Legacy Sub"]
-		require.True(t, ok, "expected direct subsidiary of legacy parent")
-		require.Len(t, got.Confidences, 2)
-		assert.Equal(t, 10, got.Confidences[0].Score)
-		assert.Equal(t, 50, got.Confidences[1].Score)
-		assert.Equal(t, 60, plugins.TotalConfidence(got))
-		assert.True(t, plugins.NeedsReview(got))
+		assertGLEIFFinding(t, names, "Acme Legacy Sub", "Acme Legacy Parent", 10, 50, true)
+	})
+	t.Run("malformed record IDs return false even with populated links", func(t *testing.T) {
+		srv := newGLEIFMockServer(t, map[string]http.HandlerFunc{"*": failRoute(t, "hasChildren must not make HTTP calls for malformed IDs")})
+		p := newGLEIFPlugin(srv.URL)
+		assert.False(t, p.hasChildren(context.Background(), nil))
+		for _, badID := range []string{"", ".", ".."} {
+			rec := withDirectChildrenLink(withUltimateChildrenLink(makeLEI(badID, "Malformed", "US", false)))
+			assert.False(t, p.hasChildren(context.Background(), &rec), "badID=%q", badID)
+		}
 	})
 }
 
 func TestGLEIFPlugin_Run_UltimateChildren_PaginationCancellationAndErrors(t *testing.T) {
-	primaryJSON := `{
-		"id": "LEI001",
-		"attributes": {
-			"entity": {
-				"legalName": {"name": "Acme Global Holdings"},
-				"legalAddress": {"country": "US"},
-				"jurisdiction": "US",
-				"status": "ACTIVE",
-				"category": "GENERAL"
-			}
-		},
-		"relationships": {
-			"ultimate-children": {"links": {"related": "https://api.gleif.org/api/v1/lei-records/LEI001/ultimate-children"}}
-		}
-	}`
+	primary := withUltimateChildrenLink(makeLEI("LEI001", "Acme Global Holdings", "US", false))
 	directSub := makeLEI("LEI010", "Acme Direct Sub", "US", true)
-	page1SubJSON := `{"id":"LEI020","attributes":{"entity":{"legalName":{"name":"Acme Page One Sub"},"legalAddress":{"country":"DE"},"status":"ACTIVE","category":"GENERAL"}}}`
-	page2SubJSON := `{"id":"LEI021","attributes":{"entity":{"legalName":{"name":"Acme Page Two Sub"},"legalAddress":{"country":"FR"},"status":"ACTIVE","category":"GENERAL"}}}`
-
-	t.Run("paginates multiple pages", func(t *testing.T) {
+	page1Sub := makeLEI("LEI020", "Acme Page One Sub", "DE", false)
+	page2Sub := makeLEI("LEI021", "Acme Page Two Sub", "FR", false)
+	err500 := func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "upstream error", http.StatusInternalServerError)
+	}
+	page1Then := func(rec leiRecord, pages *[]string, onPage1 func(), page2 http.HandlerFunc) http.HandlerFunc {
 		var mu sync.Mutex
-		var pages []string
-
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case strings.HasPrefix(r.URL.Path, "/fuzzycompletions"):
-				_, _ = w.Write(gleifFuzzyResp("LEI001"))
-			case r.URL.Path == "/lei-records/LEI001":
-				_, _ = w.Write(gleifRawRecordResp(primaryJSON))
-			case r.URL.Path == "/lei-records/LEI001/direct-children":
-				_, _ = w.Write(gleifChildrenResp(1, 1))
-			case r.URL.Path == "/lei-records/LEI001/ultimate-children":
-				page := r.URL.Query().Get("page[number]")
+		return func(w http.ResponseWriter, r *http.Request) {
+			page := r.URL.Query().Get("page[number]")
+			if pages != nil {
 				mu.Lock()
-				pages = append(pages, page)
+				*pages = append(*pages, page)
 				mu.Unlock()
-				switch page {
-				case "1":
-					_, _ = w.Write(gleifRawPageResp(1, 2, 2, page1SubJSON))
-				case "2":
-					_, _ = w.Write(gleifRawPageResp(2, 2, 2, page2SubJSON))
-				default:
-					assert.Failf(t, "unexpected page number", "page=%s", page)
-					http.NotFound(w, r)
-				}
-			case r.URL.Path == "/lei-records":
-				_, _ = w.Write(gleifSearchResp(0))
-			default:
-				http.NotFound(w, r)
 			}
-		}))
-		defer srv.Close()
-
-		p := newGLEIFPlugin(srv.URL)
-		findings, err := p.Run(context.Background(), plugins.Input{OrgName: "Acme Global Holdings"})
-		require.NoError(t, err)
-
-		mu.Lock()
-		gotPages := append([]string(nil), pages...)
-		mu.Unlock()
-		assert.Equal(t, []string{"1", "2"}, gotPages)
-
-		names := gleifFindingsByValue(findings)
-		assert.Contains(t, names, "Acme Page One Sub")
-		assert.Contains(t, names, "Acme Page Two Sub")
+			if page == "1" {
+				if onPage1 != nil {
+					onPage1()
+				}
+				_, _ = w.Write(gleifChildrenResp(1, 2, rec))
+				return
+			}
+			page2(w, r)
+		}
+	}
+	assertIncompleteUltimate := func(t *testing.T, logBuf *bytes.Buffer, names map[string]plugins.Finding, name string) {
+		t.Helper()
+		assert.Contains(t, logBuf.String(), "[gleif]")
+		assert.Contains(t, logBuf.String(), "LEI001")
+		f := assertGLEIFFinding(t, names, name, "", 15, 40, true, "as ultimate subsidiary of", "direct-children lookup incomplete")
+		assert.NotContains(t, f.Confidences[1].Justification, "(indirect)")
+	}
+	t.Run("paginates multiple pages", func(t *testing.T) {
+		var pages []string
+		h := page1Then(page1Sub, &pages, nil, func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, "2", r.URL.Query().Get("page[number]"))
+			_, _ = w.Write(gleifChildrenResp(2, 2, page2Sub))
+		})
+		findings, _ := runGLEIFPrimary(t, primary, map[string]http.HandlerFunc{"/lei-records/LEI001/ultimate-children": h})
+		assert.Equal(t, []string{"1", "2"}, pages)
+		assert.Subset(t, gleifFindingValues(findings), []string{"Acme Page One Sub", "Acme Page Two Sub"})
 	})
-
 	t.Run("context canceled between pages preserves direct children", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-
-		var mu sync.Mutex
 		var pages []string
-
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case strings.HasPrefix(r.URL.Path, "/fuzzycompletions"):
-				_, _ = w.Write(gleifFuzzyResp("LEI001"))
-			case r.URL.Path == "/lei-records/LEI001":
-				_, _ = w.Write(gleifRawRecordResp(primaryJSON))
-			case r.URL.Path == "/lei-records/LEI001/direct-children":
-				_, _ = w.Write(gleifChildrenResp(1, 1, directSub))
-			case r.URL.Path == "/lei-records/LEI001/ultimate-children":
-				page := r.URL.Query().Get("page[number]")
-				mu.Lock()
-				pages = append(pages, page)
-				mu.Unlock()
-				if page == "1" {
-					cancel()
-					_, _ = w.Write(gleifRawPageResp(1, 2, 2, page1SubJSON))
-					return
-				}
-				assert.Failf(t, "unexpected page request after cancel", "page=%s", page)
-				http.NotFound(w, r)
-			case r.URL.Path == "/lei-records":
-				_, _ = w.Write(gleifSearchResp(0))
-			default:
-				http.NotFound(w, r)
-			}
-		}))
-		defer srv.Close()
-
-		p := newGLEIFPlugin(srv.URL)
-		findings, err := p.Run(ctx, plugins.Input{OrgName: "Acme Global Holdings"})
+		srv := newGLEIFMockServer(t, map[string]http.HandlerFunc{
+			"/fuzzycompletions": jsonHandler(gleifFuzzyResp("LEI001")), "/lei-records/LEI001": jsonHandler(gleifRecordResp(primary)),
+			"/lei-records/LEI001/direct-children": jsonHandler(gleifChildrenResp(1, 1, directSub)), "/lei-records/LEI001/ultimate-children": page1Then(page1Sub, &pages, cancel, failRoute(t, "unexpected page request after cancel")),
+		})
+		findings, err := (&GLEIFPlugin{client: client.NewNoRetry(), baseURL: srv.URL}).Run(ctx, plugins.Input{OrgName: "Acme Global Holdings"})
+		srv.Close()
 		require.ErrorIs(t, err, context.Canceled)
-
-		mu.Lock()
-		gotPages := append([]string(nil), pages...)
-		mu.Unlock()
-		assert.Equal(t, []string{"1"}, gotPages)
-
-		values := gleifFindingValues(findings)
-		assert.Contains(t, values, "Acme Global Holdings")
-		assert.Contains(t, values, "Acme Direct Sub")
+		assert.Equal(t, []string{"1"}, pages)
+		assert.Subset(t, gleifFindingValues(findings), []string{"Acme Global Holdings", "Acme Direct Sub"})
 	})
-
 	t.Run("ultimate children HTTP error logs warning and preserves direct children", func(t *testing.T) {
 		logBuf := captureGLEIFLogs(t)
-
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case strings.HasPrefix(r.URL.Path, "/fuzzycompletions"):
-				_, _ = w.Write(gleifFuzzyResp("LEI001"))
-			case r.URL.Path == "/lei-records/LEI001":
-				_, _ = w.Write(gleifRawRecordResp(primaryJSON))
-			case r.URL.Path == "/lei-records/LEI001/direct-children":
-				_, _ = w.Write(gleifChildrenResp(1, 1, directSub))
-			case r.URL.Path == "/lei-records/LEI001/ultimate-children":
-				http.Error(w, "upstream error", http.StatusInternalServerError)
-			case r.URL.Path == "/lei-records":
-				_, _ = w.Write(gleifSearchResp(0))
-			default:
-				http.NotFound(w, r)
-			}
-		}))
-		defer srv.Close()
-
-		p := &GLEIFPlugin{client: client.NewNoRetry(), baseURL: srv.URL}
-		findings, err := p.Run(context.Background(), plugins.Input{OrgName: "Acme Global Holdings"})
-		require.NoError(t, err)
-
-		values := gleifFindingValues(findings)
-		assert.Contains(t, values, "Acme Global Holdings")
-		assert.Contains(t, values, "Acme Direct Sub")
+		findings, _ := runGLEIFPrimary(t, primary, map[string]http.HandlerFunc{"/lei-records/LEI001/direct-children": jsonHandler(gleifChildrenResp(1, 1, directSub)), "/lei-records/LEI001/ultimate-children": err500})
 		assert.Contains(t, logBuf.String(), "ultimate children")
+		assert.Subset(t, gleifFindingValues(findings), []string{"Acme Global Holdings", "Acme Direct Sub"})
 	})
-
+	t.Run("ultimate children page 2 HTTP error preserves page 1 findings", func(t *testing.T) {
+		logBuf := captureGLEIFLogs(t)
+		_, names := runGLEIFPrimary(t, primary, map[string]http.HandlerFunc{"/lei-records/LEI001/direct-children": jsonHandler(gleifChildrenResp(1, 1, directSub)), "/lei-records/LEI001/ultimate-children": page1Then(page1Sub, nil, nil, err500)})
+		assert.Contains(t, logBuf.String(), "ultimate children")
+		assert.Contains(t, names, "Acme Direct Sub")
+		assertGLEIFFinding(t, names, "Acme Page One Sub", "", 15, 40, true, "ultimate (indirect) subsidiary")
+	})
 	t.Run("direct children HTTP error logs warning and degrades gracefully", func(t *testing.T) {
 		logBuf := captureGLEIFLogs(t)
-
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case strings.HasPrefix(r.URL.Path, "/fuzzycompletions"):
-				_, _ = w.Write(gleifFuzzyResp("LEI001"))
-			case r.URL.Path == "/lei-records/LEI001":
-				_, _ = w.Write(gleifRawRecordResp(primaryJSON))
-			case r.URL.Path == "/lei-records/LEI001/direct-children":
-				http.Error(w, "upstream error", http.StatusInternalServerError)
-			case r.URL.Path == "/lei-records/LEI001/ultimate-children":
-				_, _ = w.Write(gleifRawPageResp(1, 1, 1, page1SubJSON))
-			case r.URL.Path == "/lei-records":
-				_, _ = w.Write(gleifSearchResp(0))
-			default:
-				http.NotFound(w, r)
-			}
-		}))
-		defer srv.Close()
-
-		p := &GLEIFPlugin{client: client.NewNoRetry(), baseURL: srv.URL}
-		findings, err := p.Run(context.Background(), plugins.Input{OrgName: "Acme Global Holdings"})
-		require.NoError(t, err)
-
-		values := gleifFindingValues(findings)
-		assert.Contains(t, values, "Acme Global Holdings")
-		assert.Contains(t, values, "Acme Page One Sub")
-		assert.Contains(t, logBuf.String(), "[gleif]")
-		assert.Contains(t, logBuf.String(), "LEI001")
+		ultBranch := makeLEI("LEI030", "Acme Page One Branch", "GB", false)
+		ultBranch.Attributes.Entity.Category = "BRANCH"
+		_, names := runGLEIFPrimary(t, primary, map[string]http.HandlerFunc{
+			"/lei-records/LEI001/direct-children": err500, "/lei-records/LEI001/ultimate-children": jsonHandler(gleifChildrenResp(1, 1, withBranchesLink(page1Sub))),
+			"/lei-records/LEI020/branches": jsonHandler(gleifChildrenResp(1, 1, ultBranch)), "*/branches": failRoute(t, "unexpected branches request"),
+		})
+		assert.Contains(t, names, "Acme Global Holdings")
+		assertIncompleteUltimate(t, logBuf, names, "Acme Page One Sub")
+		assertGLEIFFinding(t, names, "Acme Page One Branch", "Acme Page One Sub", 15, 40, true, "international branch of ultimate subsidiary")
 	})
-
+	t.Run("direct children page 2 HTTP error preserves page 1 and marks lookup incomplete", func(t *testing.T) {
+		logBuf := captureGLEIFLogs(t)
+		_, names := runGLEIFPrimary(t, primary, map[string]http.HandlerFunc{"/lei-records/LEI001/direct-children": page1Then(directSub, nil, nil, err500), "/lei-records/LEI001/ultimate-children": jsonHandler(gleifChildrenResp(1, 1, directSub, page2Sub))})
+		assertGLEIFFinding(t, names, "Acme Direct Sub", "Acme Global Holdings", 15, 50, false)
+		assertIncompleteUltimate(t, logBuf, names, "Acme Page Two Sub")
+	})
 	t.Run("truncation at maxGLEIFPages logs warning", func(t *testing.T) {
 		logBuf := captureGLEIFLogs(t)
-		var ultimateReqs atomic.Int32
-
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case strings.HasPrefix(r.URL.Path, "/fuzzycompletions"):
-				_, _ = w.Write(gleifFuzzyResp("LEI001"))
-			case r.URL.Path == "/lei-records/LEI001":
-				_, _ = w.Write(gleifRawRecordResp(primaryJSON))
-			case r.URL.Path == "/lei-records/LEI001/direct-children":
-				_, _ = w.Write(gleifChildrenResp(1, 1))
-			case r.URL.Path == "/lei-records/LEI001/ultimate-children":
-				ultimateReqs.Add(1)
+		var reqs atomic.Int32
+		findings, _ := runGLEIFPrimary(t, primary, map[string]http.HandlerFunc{
+			"/lei-records/LEI001/ultimate-children": func(w http.ResponseWriter, r *http.Request) {
+				reqs.Add(1)
 				page, _ := strconv.Atoi(r.URL.Query().Get("page[number]"))
-				if page == 0 {
-					page = 1
-				}
-				lastPage := maxGLEIFPages + 5
+				page, lastPage := max(1, page), maxGLEIFPages+5
 				if page > maxGLEIFPages+10 {
 					assert.Failf(t, "pagination failed to stop at maxGLEIFPages", "page=%d", page)
 					lastPage = page
 				}
-				rec := fmt.Sprintf(
-					`{"id":"LEI_PAGE_%03d","attributes":{"entity":{"legalName":{"name":"Acme Sub Page %d"},"legalAddress":{"country":"DE"},"status":"ACTIVE","category":"GENERAL"}}}`,
-					page, page,
-				)
-				_, _ = w.Write(gleifRawPageResp(page, lastPage, lastPage*200, rec))
-			case r.URL.Path == "/lei-records":
-				_, _ = w.Write(gleifSearchResp(0))
-			default:
-				http.NotFound(w, r)
-			}
-		}))
-		defer srv.Close()
-
-		p := &GLEIFPlugin{client: client.NewNoRetry(), baseURL: srv.URL}
-		findings, err := p.Run(context.Background(), plugins.Input{OrgName: "Acme Global Holdings"})
-		require.NoError(t, err)
-
-		assert.Equal(t, int32(maxGLEIFPages), ultimateReqs.Load())
+				rec := makeLEI(fmt.Sprintf("LEI_PAGE_%03d", page), fmt.Sprintf("Acme Sub Page %d", page), "DE", false)
+				_, _ = w.Write(gleifPageResp(leiPagination{CurrentPage: page, LastPage: lastPage, Total: lastPage * 200}, rec))
+			},
+		})
+		assert.Equal(t, int32(maxGLEIFPages), reqs.Load())
 		assert.Contains(t, logBuf.String(), "truncated")
 		assert.Contains(t, logBuf.String(), "ultimate-children")
-		values := gleifFindingValues(findings)
-		assert.Contains(t, values, "Acme Sub Page 1")
-		assert.Contains(t, values, fmt.Sprintf("Acme Sub Page %d", maxGLEIFPages))
+		assert.Subset(t, gleifFindingValues(findings), []string{"Acme Sub Page 1", fmt.Sprintf("Acme Sub Page %d", maxGLEIFPages)})
 	})
 }

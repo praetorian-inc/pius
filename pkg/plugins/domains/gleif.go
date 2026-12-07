@@ -120,14 +120,15 @@ func (p *GLEIFPlugin) Run(ctx context.Context, input plugins.Input) ([]plugins.F
 		out.findings[0].Data["corporate_parent"] = directParentName
 	}
 
-	if err := p.enrichChildren(ctx, primary.ID, "", "subsidiary", p.primaryName, &out); err != nil {
+	directComplete, err := p.enrichChildren(ctx, primary.ID, "", "subsidiary", p.primaryName, &out)
+	if err != nil {
 		return uniqueFindings(out.findings), err
 	}
-	if err := p.enrichUltimateChildren(ctx, primary, &out); err != nil {
+	if err := p.enrichUltimateChildren(ctx, primary, directComplete, &out); err != nil {
 		return uniqueFindings(out.findings), err
 	}
 	for _, parent := range parents {
-		if err := p.enrichChildren(ctx, parent.lei, primary.ID, "sibling", parent.name, &out); err != nil {
+		if _, err := p.enrichChildren(ctx, parent.lei, primary.ID, "sibling", parent.name, &out); err != nil {
 			return uniqueFindings(out.findings), err
 		}
 	}
@@ -237,13 +238,16 @@ func (p *GLEIFPlugin) emitRelated(ctx context.Context, lei, relation string, out
 }
 
 // enrichChildren fetches children of lei, emits findings for each (skipping
-// excludeLEI), and returns a context error if the context is cancelled.
-func (p *GLEIFPlugin) enrichChildren(ctx context.Context, lei, excludeLEI, relation, corporateParent string, out *gleifResults) error {
+// excludeLEI), reports whether the fetch completed without error, and returns
+// a context error if the context is cancelled.
+func (p *GLEIFPlugin) enrichChildren(ctx context.Context, lei, excludeLEI, relation, corporateParent string, out *gleifResults) (bool, error) {
 	children, err := p.getChildren(ctx, lei)
+	complete := true
 	if err != nil {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return false, ctx.Err()
 		}
+		complete = false
 		log.Printf("[gleif] %s failed for %s: %v", relation, lei, err)
 	}
 	for _, child := range children {
@@ -252,15 +256,17 @@ func (p *GLEIFPlugin) enrichChildren(ctx context.Context, lei, excludeLEI, relat
 		}
 		out.addHierarchy(p.recordToPreseed(child, relation, corporateParent), child, relation)
 	}
-	return nil
+	return complete, nil
 }
 
-// enrichUltimateChildren fetches indirect subsidiaries of primary via
-// /ultimate-children when the primary record advertises the relationship link.
-// Entities already emitted (primary, parents, direct subsidiaries) are skipped
-// by LEI so direct-subsidiary provenance is preserved, and inactive, branch,
-// and fund records are filtered in Go.
-func (p *GLEIFPlugin) enrichUltimateChildren(ctx context.Context, primary *leiRecord, out *gleifResults) error {
+// enrichUltimateChildren fetches subsidiaries of primary via /ultimate-children
+// when the primary record advertises the relationship link. Entities already
+// emitted (primary, parents, direct subsidiaries) are skipped by LEI so
+// direct-subsidiary provenance is preserved, and inactive, branch, and fund
+// records are filtered in Go. When directComplete is false, emitted records
+// use "ultimate-subsidiary-incomplete" so their justification does not claim
+// they are confirmed indirect subsidiaries.
+func (p *GLEIFPlugin) enrichUltimateChildren(ctx context.Context, primary *leiRecord, directComplete bool, out *gleifResults) error {
 	if !hasUltimateChildren(primary) {
 		return nil
 	}
@@ -274,6 +280,10 @@ func (p *GLEIFPlugin) enrichUltimateChildren(ctx context.Context, primary *leiRe
 		}
 		log.Printf("[gleif] ultimate children failed for %s: %v", primary.ID, err)
 	}
+	relation := "ultimate-subsidiary"
+	if !directComplete {
+		relation = "ultimate-subsidiary-incomplete"
+	}
 	seen := leiSet(out.findings)
 	for _, child := range children {
 		if child.ID == primary.ID || !isEligibleUltimateChild(child) {
@@ -282,7 +292,7 @@ func (p *GLEIFPlugin) enrichUltimateChildren(ctx context.Context, primary *leiRe
 		if _, ok := seen[child.ID]; ok {
 			continue
 		}
-		out.addHierarchy(p.recordToPreseed(child, "ultimate-subsidiary", ""), child, "ultimate-subsidiary")
+		out.addHierarchy(p.recordToPreseed(child, relation, ""), child, relation)
 		seen[child.ID] = struct{}{}
 	}
 	return nil
@@ -335,7 +345,7 @@ func (p *GLEIFPlugin) enrichBranches(ctx context.Context, out *gleifResults) err
 		switch host.relation {
 		case "sibling":
 			branchRelation = "sibling-branch"
-		case "ultimate-subsidiary":
+		case "ultimate-subsidiary", "ultimate-subsidiary-incomplete":
 			branchRelation = "ultimate-subsidiary-branch"
 		}
 		for _, branch := range branches {
@@ -624,14 +634,11 @@ func (p *GLEIFPlugin) resolveEntity(ctx context.Context, name string) (*leiRecor
 // Checks relationship links on the record first to avoid extra HTTP calls, falling
 // back to /direct-children?page[size]=1 when neither link is populated.
 func (p *GLEIFPlugin) hasChildren(ctx context.Context, record *leiRecord) bool {
-	if record == nil {
+	if record == nil || record.ID == "" || record.ID == "." || record.ID == ".." {
 		return false
 	}
 	if hasDirectChildren(record) || hasUltimateChildren(record) {
 		return true
-	}
-	if record.ID == "" || record.ID == "." || record.ID == ".." {
-		return false
 	}
 	u := fmt.Sprintf("%s/lei-records/%s/direct-children?page[size]=1",
 		p.gleifBase(), url.PathEscape(record.ID))
@@ -811,6 +818,9 @@ func (p *GLEIFPlugin) recordToPreseed(record leiRecord, relation, corporateParen
 	case "ultimate-subsidiary":
 		plugins.AddConfidence(&f, 40,
 			fmt.Sprintf("LEI registry lists %q as ultimate (indirect) subsidiary of %q", name, p.primaryName))
+	case "ultimate-subsidiary-incomplete":
+		plugins.AddConfidence(&f, 40,
+			fmt.Sprintf("LEI registry lists %q as ultimate subsidiary of %q (direct-children lookup incomplete)", name, p.primaryName))
 	case "sibling":
 		plugins.AddConfidence(&f, 30,
 			fmt.Sprintf("Shares corporate parent with %q (discovered via LEI hierarchy)", p.primaryName))
