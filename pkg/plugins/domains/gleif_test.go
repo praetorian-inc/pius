@@ -1671,6 +1671,47 @@ func TestGLEIFPlugin_Run_UltimateChildren_DirectAndIndirectDeduplication(t *test
 	})
 }
 
+func TestGLEIFPlugin_Run_EmitsOtherNamePreseeds(t *testing.T) {
+	primary := withUltimateChildrenLink(makeLEI("LEI001", "Acme Corp", "US", false))
+	primary.Attributes.Entity.OtherNames = []leiLegalName{
+		{Name: "Acme Trading", Type: "TRADING_OR_OPERATING_NAME"}, {Name: "ACME  corp", Type: "PREVIOUS_LEGAL_NAME"},
+		{Name: "Acme Alt", Type: "ALTERNATIVE_LANGUAGE_LEGAL_NAME"}, {Name: "Acme Untyped"},
+	}
+	primary.Attributes.Entity.TransliteratedOtherNames = []leiLegalName{{Name: "ACME KK", Type: "PREFERRED_ASCII_TRANSLITERATED_LEGAL_NAME"}}
+	subA := makeLEI("LEI010", "Acme Sub A", "US", false)
+	subA.Attributes.Entity.OtherNames = []leiLegalName{{Name: "Oldco  Ltd", Type: "PREVIOUS_LEGAL_NAME"}, {Name: "acme sub b", Type: "PREVIOUS_LEGAL_NAME"}}
+	subB := makeLEI("LEI011", "Acme Sub B", "US", false)
+	subB.Attributes.Entity.OtherNames = []leiLegalName{{Name: "OLDCO LTD", Type: "PREVIOUS_LEGAL_NAME"}}
+	subC := makeLEI("LEI012", "Acme Sub C", "US", false)
+	subC.Attributes.Entity.Status = "INACTIVE"
+	subC.Attributes.Entity.OtherNames = []leiLegalName{{Name: "Dead Name", Type: "PREVIOUS_LEGAL_NAME"}}
+	grandchild := makeLEI("LEI020", "Acme Grandchild", "US", false)
+	grandchild.Attributes.Entity.OtherNames = []leiLegalName{{Name: "Grandchild Old", Type: "PREVIOUS_LEGAL_NAME"}}
+	routes := map[string]http.HandlerFunc{
+		"/lei-records/LEI001/direct-children":   jsonHandler(gleifChildrenResp(1, 1, subA, subB, subC)),
+		"/lei-records/LEI001/ultimate-children": jsonHandler(gleifChildrenResp(1, 1, grandchild)),
+	}
+
+	findings, names := runGLEIFPrimary(t, primary, routes)
+	assert.ElementsMatch(t, []string{"Acme Corp", "Acme Sub A", "Acme Sub B", "Acme Sub C", "Acme Grandchild", "Acme Trading", "Oldco Ltd"}, gleifFindingValues(findings))
+	oldco := assertGLEIFFinding(t, names, "Oldco Ltd", "Acme Sub A", 15, 35, true, "PREVIOUS_LEGAL_NAME", "Acme Sub A")
+	assert.Equal(t, plugins.FindingPreseed, oldco.Type)
+	for k, want := range map[string]any{"lei": "LEI010", "external_reference": "https://search.gleif.org/#/record/LEI010", "alternate_name_type": "PREVIOUS_LEGAL_NAME", "preseed_type": "organization-name"} {
+		assert.Equal(t, want, oldco.Data[k], "data[%s]", k)
+	}
+	assertGLEIFFinding(t, names, "Acme Trading", "Acme Corp", 15, 35, true, "TRADING_OR_OPERATING_NAME")
+	assert.NotContains(t, names["Acme Sub A"].Data, "alternate_name_type")
+
+	t.Run("lower-ranked candidate", func(t *testing.T) {
+		routes["/fuzzycompletions"] = jsonHandler(gleifFuzzyMultiResp("LEI_LEAF", "LEI001"))
+		routes["/lei-records/LEI_LEAF"] = jsonHandler(gleifRecordResp(makeLEI("LEI_LEAF", "Acme Leaf LLC", "US", false)))
+		routes["/lei-records/LEI_LEAF/direct-children"] = jsonHandler(gleifChildrenResp(1, 1))
+
+		_, names := runGLEIFPrimary(t, primary, routes)
+		assertGLEIFFinding(t, names, "Acme Trading", "Acme Corp", 10, 35, true)
+	})
+}
+
 func TestGLEIFPlugin_Run_UltimateChildren_NotRequestedWithoutRelatedLink(t *testing.T) {
 	emptyRel := makeLEI("LEI001", "Acme Corp", "US", false)
 	emptyRel.Relationships.UltimateChildren.Links = map[string]string{"related": ""}

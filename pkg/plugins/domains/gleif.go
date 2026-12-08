@@ -37,6 +37,7 @@ func NewGLEIFPlugin(c *client.Client) *GLEIFPlugin {
 //  6. Fetch international branches of each emitted entity whose record exposes branches
 //  7. Search for residual active LEIs whose legal name starts with the brand
 //     and that have no parent, head-office, or fund-manager relationship
+//  8. Emit previous and trading names of the primary and its direct subsidiaries
 //
 // All enrichment steps are best-effort: HTTP errors log a warning and continue.
 // Phase 0 (independent): requires only OrgName.
@@ -71,7 +72,16 @@ const (
 	// NeedsReview is true. Organization-name preseeds are not discarded below
 	// ConfidenceLow; the comparison that matters is the sibling band.
 	unlinkedBrandScore = 20
+
+	// otherNameScore keeps a previous or trading name reviewable at either
+	// resolution rank: 15+35=50 and 10+35=45, both below ConfidenceHigh.
+	otherNameScore = 35
 )
+
+var preseedOtherNameTypes = map[string]bool{
+	"PREVIOUS_LEGAL_NAME":       true,
+	"TRADING_OR_OPERATING_NAME": true,
+}
 
 func (p *GLEIFPlugin) Name() string { return "gleif" }
 func (p *GLEIFPlugin) Description() string {
@@ -142,6 +152,7 @@ func (p *GLEIFPlugin) Run(ctx context.Context, input plugins.Input) ([]plugins.F
 	if err := p.expandUnlinked(ctx, primary, &out); err != nil {
 		return uniqueFindings(out.findings), err
 	}
+	out.findings = append(out.findings, p.otherNamePreseeds(&out)...)
 
 	return uniqueFindings(out.findings), nil
 }
@@ -161,10 +172,14 @@ type gleifResults struct {
 	findings        []plugins.Finding
 	branchHosts     []gleifBranchHost
 	seenBranchHosts map[string]struct{}
+	otherNameHosts  []leiRecord
 }
 
 func (r *gleifResults) addHierarchy(finding plugins.Finding, record leiRecord, relation string) {
 	r.findings = append(r.findings, finding)
+	if relation == "primary" || relation == "subsidiary" {
+		r.otherNameHosts = append(r.otherNameHosts, record)
+	}
 	if record.ID == "" || record.Attributes.Entity.LegalName.Name == "" || !hasBranches(record) {
 		return
 	}
@@ -447,6 +462,56 @@ func unlinkedJustification(name, brand, reason string) string {
 		justification += fmt.Sprintf("; reporting exception %s", reason)
 	}
 	return justification
+}
+
+// otherNamePreseeds emits previous and trading names of the active primary and
+// its direct subsidiaries. It runs after every legal-name pass, so a legal name
+// wins a collision and leiSet in earlier passes never sees these findings.
+func (p *GLEIFPlugin) otherNamePreseeds(out *gleifResults) []plugins.Finding {
+	seen := map[string]struct{}{normalizeGLEIFName(p.orgName): {}}
+	for _, finding := range out.findings {
+		seen[normalizeGLEIFName(finding.Value)] = struct{}{}
+	}
+
+	var findings []plugins.Finding
+	for _, host := range out.otherNameHosts {
+		if host.Attributes.Entity.Status != "ACTIVE" {
+			continue
+		}
+
+		for _, other := range host.Attributes.Entity.OtherNames {
+			key := normalizeGLEIFName(other.Name)
+			if key == "" || !preseedOtherNameTypes[other.Type] {
+				continue
+			}
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+
+			findings = append(findings, p.otherNameToPreseed(host, other))
+		}
+	}
+
+	return findings
+}
+
+func (p *GLEIFPlugin) otherNameToPreseed(host leiRecord, other leiLegalName) plugins.Finding {
+	owner := host.Attributes.Entity.LegalName.Name
+	name := strings.Join(strings.Fields(other.Name), " ")
+
+	finding := p.recordToPreseed(host, "other-name", owner)
+	finding.Value = name
+	finding.Data["preseed_title"] = name
+	finding.Data["alternate_name_type"] = other.Type
+	plugins.AddConfidence(&finding, otherNameScore,
+		fmt.Sprintf("GLEIF lists %q as %s of %q", name, other.Type, owner))
+
+	return finding
+}
+
+func normalizeGLEIFName(name string) string {
+	return strings.ToLower(strings.Join(strings.Fields(name), " "))
 }
 
 func (p *GLEIFPlugin) searchActiveByLegalName(ctx context.Context, brand string) ([]leiRecord, bool, error) {
@@ -1014,6 +1079,7 @@ type leiEntity struct {
 
 type leiLegalName struct {
 	Name string `json:"name"`
+	Type string `json:"type,omitempty"`
 }
 
 type leiAddress struct {
