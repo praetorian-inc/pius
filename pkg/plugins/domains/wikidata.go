@@ -133,13 +133,10 @@ func (p *WikidataPlugin) Run(ctx context.Context, input plugins.Input) ([]plugin
 	}
 
 	findings := p.buildFindings(orgName, target, evidence)
-	if evidence.partial && len(findings) == 0 {
-		if ctx.Err() != nil {
-			return nil, fmt.Errorf("wikidata: partial discovery for %q (%s) produced no findings: %w", orgName, target.id, ctx.Err())
-		}
-		return nil, fmt.Errorf("wikidata: partial discovery for %q (%s) produced no findings", orgName, target.id)
+	if evidence.partialErr != nil && len(findings) == 0 {
+		return nil, fmt.Errorf("wikidata: partial discovery for %q (%s) produced no findings: %w", orgName, target.id, evidence.partialErr)
 	}
-	if apiCache != nil && !evidence.partial {
+	if apiCache != nil && evidence.partialErr == nil {
 		apiCache.Set(cacheKey, findings)
 	}
 	return findings, nil
@@ -167,12 +164,12 @@ func (p *WikidataPlugin) collectEvidence(
 	ctx context.Context,
 	targetID string,
 ) (wikidataEvidence, error) {
-	entityIDs, partial, err := p.discoverEntityIDs(ctx, targetID)
+	entityIDs, partialErr, err := p.discoverEntityIDs(ctx, targetID)
 	if err != nil {
 		return wikidataEvidence{}, err
 	}
 	if len(entityIDs) == 0 {
-		return wikidataEvidence{partial: partial}, nil
+		return wikidataEvidence{partialErr: partialErr}, nil
 	}
 
 	documentIDs := strutil.Unique(append([]string{targetID}, entityIDs...))
@@ -184,7 +181,7 @@ func (p *WikidataPlugin) collectEvidence(
 	return wikidataEvidence{
 		entities:          buildEntityEvidence(targetID, entityIDs, documents),
 		targetRootDomains: extractTargetRootDomains(documents[targetID], p.currentTime()),
-		partial:           partial,
+		partialErr:        partialErr,
 	}, nil
 }
 
@@ -447,7 +444,7 @@ type entityEvidence struct {
 type wikidataEvidence struct {
 	entities          []entityEvidence
 	targetRootDomains map[string]struct{}
-	partial           bool
+	partialErr        error
 }
 
 type relationshipAssessment struct {
