@@ -60,7 +60,7 @@ func NewApolloPlugin(c *client.Client, apiKey string) *ApolloPlugin {
 
 func (p *ApolloPlugin) Name() string { return "apollo" }
 func (p *ApolloPlugin) Description() string {
-	return "Apollo.io: discovers org domains via organization enrichment API (requires APOLLO_API_KEY)"
+	return "Apollo.io: discovers org domains via organization enrichment and company search APIs (requires APOLLO_API_KEY)"
 }
 func (p *ApolloPlugin) Category() string { return "domain" }
 func (p *ApolloPlugin) Phase() int       { return 0 }
