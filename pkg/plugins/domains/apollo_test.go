@@ -248,6 +248,55 @@ func TestApolloPlugin_ExtractFindings_FieldLabels(t *testing.T) {
 	assert.Equal(t, "blog_url", fieldMap["blog.acme.io"])
 }
 
+func TestApolloPlugin_ExtractFindings_Suborganizations(t *testing.T) {
+	p := &ApolloPlugin{}
+	primary := "verogen.com"
+	website := "https://www.verogen-web.com"
+	blog := "https://blog.verogen.com"
+
+	org := &apolloOrg{
+		PrimaryDomain:    &primary,
+		WebsiteURL:       &website,
+		BlogURL:          &blog,
+		PersonnelDomains: []string{"verogen-mail.com"},
+		Suborganizations: []apolloSuborg{
+			{Name: "GED Match", WebsiteURL: nil},
+			{Name: "Invalid IP Suborg", WebsiteURL: apolloStrPtr("http://192.168.1.1")},
+			{Name: "Invalid Localhost Suborg", WebsiteURL: apolloStrPtr("localhost")},
+			{Name: "  Match DNA  ", WebsiteURL: apolloStrPtr("http://www.matchdna.com/home")},
+			{Name: "Duplicate Match DNA", WebsiteURL: apolloStrPtr("https://matchdna.com/other")},
+			{Name: "   ", WebsiteURL: apolloStrPtr("https://unnamed-suborg.com")},
+			// Precedence checks: higher-priority fields must not be overwritten by suborganizations.
+			{Name: "Primary Shadow", WebsiteURL: apolloStrPtr("https://www.verogen.com")},
+			{Name: "Website Shadow", WebsiteURL: apolloStrPtr("https://verogen-web.com")},
+			{Name: "Blog Shadow", WebsiteURL: apolloStrPtr("https://blog.verogen.com")},
+			{Name: "Personnel Shadow", WebsiteURL: apolloStrPtr("https://verogen-mail.com")},
+		},
+	}
+
+	byVal := findingsByValue(t, p.extractFindings("Verogen, Inc.", org))
+	require.Len(t, byVal, 6)
+
+	assert.Equal(t, "primary_domain", byVal["verogen.com"].Data["field"])
+	assert.NotContains(t, byVal["verogen.com"].Data, "suborg")
+	assert.Equal(t, "website_url", byVal["verogen-web.com"].Data["field"])
+	assert.NotContains(t, byVal["verogen-web.com"].Data, "suborg")
+	assert.Equal(t, "blog_url", byVal["blog.verogen.com"].Data["field"])
+	assert.NotContains(t, byVal["blog.verogen.com"].Data, "suborg")
+	assert.Equal(t, "personnel_domain", byVal["verogen-mail.com"].Data["field"])
+	assert.NotContains(t, byVal["verogen-mail.com"].Data, "suborg")
+
+	matchDNA := byVal["matchdna.com"]
+	assert.Equal(t, "suborganization", matchDNA.Data["field"])
+	assert.Equal(t, "Verogen, Inc.", matchDNA.Data["org"])
+	assert.Equal(t, "Match DNA", matchDNA.Data["suborg"], "first suborg name wins on duplicate domain and is trimmed")
+
+	unnamed := byVal["unnamed-suborg.com"]
+	assert.Equal(t, "suborganization", unnamed.Data["field"])
+	assert.Equal(t, "Verogen, Inc.", unnamed.Data["org"])
+	assert.NotContains(t, unnamed.Data, "suborg", "blank suborg name must be omitted")
+}
+
 // ── APICache integration ──────────────────────────────────────────────────────
 
 func TestApolloPlugin_Cache_WriteAndRead(t *testing.T) {
@@ -363,9 +412,9 @@ func TestApolloPlugin_Run_ExtractsDomains(t *testing.T) {
 	assert.Equal(t, "/api/v1/mixed_companies/search", searchPath)
 	assert.Equal(t, "test-key", searchKey)
 	assert.True(t, searchDecodeOK)
-	assert.Equal(t, "Acme Corp", searchBody.QOrgName)
+	assert.Equal(t, "Acme", searchBody.QOrgName)
 	assert.Equal(t, 1, searchBody.Page)
-	assert.Equal(t, 10, searchBody.PerPage)
+	assert.Equal(t, 100, searchBody.PerPage)
 	assert.Equal(t, http.MethodGet, enrichMethod)
 	assert.Equal(t, "acme.com", enrichDomain)
 	assert.Equal(t, "test-key", enrichKey)
@@ -782,6 +831,16 @@ func TestApolloPlugin_Run_IgnoresLegacyUnversionedCacheEntry(t *testing.T) {
 			wantNeedsReview: true,
 		},
 		{
+			name:            "legacy_v2_org_name_nil_ignored",
+			legacyKey:       strings.ToLower("v2|Acme Corp|"),
+			legacyFindings:  nil,
+			input:           plugins.Input{OrgName: "Acme Corp"},
+			wantSearchCalls: 1,
+			wantEnrichCalls: 1,
+			wantScores:      map[string]int{"acme.com": 55, "acme-mail.com": 45},
+			wantNeedsReview: true,
+		},
+		{
 			name:            "legacy_domain_anchored_unstripped_www_ignored",
 			legacyKey:       strings.ToLower("Acme Corp|acme.com"),
 			legacyFindings:  []plugins.Finding{legacyUnstrippedWWW},
@@ -840,8 +899,8 @@ func TestApolloPlugin_Run_IgnoresLegacyUnversionedCacheEntry(t *testing.T) {
 
 			findings2, err := p.Run(context.Background(), tc.input)
 			require.NoError(t, err)
-			assert.Equal(t, tc.wantSearchCalls, searchCalls.Load(), "second call must hit v2 cache")
-			assert.Equal(t, tc.wantEnrichCalls, enrichCalls.Load(), "second call must hit v2 cache")
+			assert.Equal(t, tc.wantSearchCalls, searchCalls.Load(), "second call must hit v3 cache")
+			assert.Equal(t, tc.wantEnrichCalls, enrichCalls.Load(), "second call must hit v3 cache")
 			assert.Equal(t, findings, findings2)
 		})
 	}
@@ -1307,6 +1366,75 @@ func TestNormalizeApolloDomain(t *testing.T) {
 	}
 }
 
+func TestApolloSearchQuery(t *testing.T) {
+	tests := []struct {
+		input string
+		want  string
+	}{
+		{"Parse Biosciences Inc.", "Parse Biosciences"},
+		{"Verogen, Inc.", "Verogen"},
+		{"STAT-Dx Life S.L.", "STAT-Dx Life"},
+		{"QIAGEN N.V.", "QIAGEN"},
+		{"Booking.com B.V.", "Booking.com"},
+		{"Acme S.A.", "Acme"},
+		{"Acme L.L.C.", "Acme"},
+		{"Acme Pvt. Ltd.", "Acme"},
+		{"Acme GmbH & Co. KG", "Acme"},
+		{"Tiffany & Co.", "Tiffany"},
+		{"Procter & Gamble Co.", "Procter & Gamble"},
+		{"AT&T Inc.", "AT&T"},
+		{"L'Oréal S.A.", "L'Oréal"},
+		{"Skechers U.S.A., Inc.", "Skechers U.S.A."},
+		{"SL Green Realty Corp.", "SL Green Realty"},
+		{"Foo &", "Foo &"},
+		{"Limited Co.", "Limited Co."},
+		{"   Genoox  ", "Genoox"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.input, func(t *testing.T) {
+			assert.Equal(t, tt.want, apolloSearchQuery(tt.input))
+		})
+	}
+}
+
+func TestApolloDomainLabelMatches(t *testing.T) {
+	tests := []struct {
+		name          string
+		query         string
+		primaryDomain string
+		want          bool
+	}{
+		// Positive matches
+		{"exact_brand_domain", "Genoox", "genoox.com", true},
+		{"subdomain_uses_etld_plus_one", "Genoox", "app.genoox.com", true},
+		{"hyphenated_brand_hyphenated_domain", "STAT-Dx", "stat-dx.com", true},
+		{"hyphenated_brand_joined_domain", "STAT-Dx", "statdx.com", true},
+		{"multiword_brand_joined_domain", "Parse Biosciences Inc.", "parsebiosciences.com", true},
+		{"multiword_brand_hyphenated_domain", "Parse Biosciences Inc.", "parse-biosciences.com", true},
+		{"multi_label_public_suffix", "Acme Corp", "acme.co.uk", true},
+		// Negative matches
+		{"prefix_collision_rejected", "Acme", "acmesmokedfish.com", false},
+		{"suffix_appended_joined_rejected", "Acme", "acmecorp.com", false},
+		{"suffix_appended_hyphenated_rejected", "Acme", "acme-corp.com", false},
+		{"extra_word_hyphenated_rejected", "Acme", "acme-world.com", false},
+		{"single_char_rejected", "X", "x.com", false},
+		{"two_char_rejected", "HP Inc.", "hp.com", false},
+		{"hyphen_inflated_two_char_rejected", "A B", "a-b.com", false},
+		{"dotted_brand_not_matched_on_single_label", "Booking.com B.V.", "booking.com", false},
+		{"punycode_label_rejected", "XN Mnchen 3ya", "xn--mnchen-3ya.de", false},
+		{"empty_domain_rejected", "Genoox", "", false},
+		{"empty_query_rejected", "", "genoox.com", false},
+		{"bare_public_suffix_rejected", "Genoox", "co.uk", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, apolloDomainLabelMatches(gleifBrandTokens(tt.query), tt.primaryDomain))
+		})
+	}
+}
+
 func TestApolloOrgNameMatches(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -1356,7 +1484,7 @@ func TestSelectUniqueApolloOrg(t *testing.T) {
 		require.True(t, ok)
 		require.NotNil(t, match)
 		assert.Equal(t, "acme.com", match.primaryDomain)
-		assert.Contains(t, match.blogURLs, "https://blog.acme.io")
+		assert.Contains(t, match.blogURLs, "blog.acme.io")
 	})
 
 	t.Run("collapses_org_and_account_by_normalized_primary_domain", func(t *testing.T) {
@@ -1410,7 +1538,7 @@ func TestSelectUniqueApolloOrg(t *testing.T) {
 		require.True(t, ok)
 		require.NotNil(t, match)
 		assert.Equal(t, "acme.com", match.primaryDomain)
-		assert.Contains(t, match.websiteURLs, "https://www.acme-web.com")
+		assert.Contains(t, match.websiteURLs, "acme-web.com")
 	})
 
 	t.Run("transitive_merge_across_org_id_and_domain", func(t *testing.T) {
@@ -1439,8 +1567,8 @@ func TestSelectUniqueApolloOrg(t *testing.T) {
 		require.True(t, ok)
 		require.NotNil(t, match)
 		assert.Equal(t, "acme.com", match.primaryDomain)
-		assert.Contains(t, match.websiteURLs, "https://acme-web.com")
-		assert.Contains(t, match.blogURLs, "https://blog.acme.com")
+		assert.Contains(t, match.websiteURLs, "acme-web.com")
+		assert.Contains(t, match.blogURLs, "blog.acme.com")
 	})
 
 	t.Run("conflicting_primary_domains_under_same_org_id_fails_closed", func(t *testing.T) {
@@ -1499,15 +1627,126 @@ func TestSelectUniqueApolloOrg(t *testing.T) {
 		assert.Nil(t, match)
 	})
 
-	t.Run("multi_org_tie_one_present_one_missing_primary_domain", func(t *testing.T) {
+	t.Run("ignores_domainless_stub_duplicate_for_single_match", func(t *testing.T) {
+		resp := &apolloSearchResponse{
+			Organizations: []apolloSearchOrg{
+				{ID: "5da6b70a", Name: "Parse Biosciences", PrimaryDomain: apolloStrPtr("parsebiosciences.com")},
+				{ID: "6727f6a4", Name: "Parse Biosciences", PrimaryDomain: nil},
+				{ID: "stub_invalid_url", Name: "Parse Biosciences, Inc.", WebsiteURL: apolloStrPtr("http://192.168.1.1")},
+			},
+		}
+
+		match, ok := selectUniqueApolloOrg("Parse Biosciences Inc.", resp)
+		require.True(t, ok)
+		require.NotNil(t, match)
+		assert.Equal(t, "parsebiosciences.com", match.primaryDomain)
+	})
+
+	t.Run("multi_org_tie_one_primary_one_website_only_fails_closed", func(t *testing.T) {
 		resp := &apolloSearchResponse{
 			Organizations: []apolloSearchOrg{
 				{ID: "org_1", Name: "Acme Corp", PrimaryDomain: apolloStrPtr("acme.com")},
-				{ID: "org_2", Name: "Acme, Inc.", PrimaryDomain: nil},
+				{ID: "org_2", Name: "Acme, Inc.", PrimaryDomain: nil, WebsiteURL: apolloStrPtr("https://other-acme.com")},
 			},
 		}
 
 		match, ok := selectUniqueApolloOrg("Acme Corp", resp)
+		assert.False(t, ok)
+		assert.Nil(t, match)
+	})
+
+	t.Run("multi_org_tie_two_website_only_orgs_fails_closed", func(t *testing.T) {
+		resp := &apolloSearchResponse{
+			Organizations: []apolloSearchOrg{
+				{ID: "org_1", Name: "Acme Corp", WebsiteURL: apolloStrPtr("https://acme-a.com")},
+				{ID: "org_2", Name: "Acme, Inc.", WebsiteURL: apolloStrPtr("https://acme-b.com")},
+			},
+		}
+
+		match, ok := selectUniqueApolloOrg("Acme Corp", resp)
+		assert.False(t, ok)
+		assert.Nil(t, match)
+	})
+
+	t.Run("single_website_only_candidate_still_matches", func(t *testing.T) {
+		resp := &apolloSearchResponse{
+			Organizations: []apolloSearchOrg{
+				{ID: "org_1", Name: "Acme Corp", PrimaryDomain: nil, WebsiteURL: apolloStrPtr("https://acme-only.com")},
+			},
+		}
+
+		match, ok := selectUniqueApolloOrg("Acme Corp", resp)
+		require.True(t, ok)
+		require.NotNil(t, match)
+		assert.Empty(t, match.primaryDomain)
+		assert.Equal(t, []string{"acme-only.com"}, match.websiteURLs)
+	})
+
+	t.Run("rebrand_match_via_domain_label", func(t *testing.T) {
+		resp := &apolloSearchResponse{
+			Organizations: []apolloSearchOrg{
+				{ID: "org_1", Name: "Franklin by QIAGEN", PrimaryDomain: apolloStrPtr("genoox.com")},
+			},
+		}
+
+		match, ok := selectUniqueApolloOrg("Genoox", resp)
+		require.True(t, ok)
+		require.NotNil(t, match)
+		assert.Equal(t, "genoox.com", match.primaryDomain)
+	})
+
+	t.Run("rebrand_match_ignores_domainless_stub", func(t *testing.T) {
+		resp := &apolloSearchResponse{
+			Organizations: []apolloSearchOrg{
+				{ID: "org_1", Name: "Franklin by QIAGEN", PrimaryDomain: apolloStrPtr("genoox.com")},
+				{ID: "org_2", Name: "Genoox", PrimaryDomain: nil},
+			},
+		}
+
+		match, ok := selectUniqueApolloOrg("Genoox", resp)
+		require.True(t, ok)
+		require.NotNil(t, match)
+		assert.Equal(t, "genoox.com", match.primaryDomain)
+	})
+
+	t.Run("rebrand_merges_with_account_on_same_primary_domain", func(t *testing.T) {
+		resp := &apolloSearchResponse{
+			Organizations: []apolloSearchOrg{
+				{ID: "org_1", Name: "Franklin by QIAGEN", PrimaryDomain: apolloStrPtr("genoox.com")},
+			},
+			Accounts: []apolloSearchOrg{
+				{ID: "acct_1", Name: "Genoox", Domain: apolloStrPtr("http://www.genoox.com"), BlogURL: apolloStrPtr("https://blog.genoox.com")},
+			},
+		}
+
+		match, ok := selectUniqueApolloOrg("Genoox", resp)
+		require.True(t, ok)
+		require.NotNil(t, match)
+		assert.Equal(t, "genoox.com", match.primaryDomain)
+		assert.Contains(t, match.blogURLs, "blog.genoox.com")
+	})
+
+	t.Run("name_match_and_distinct_domain_label_match_fails_closed", func(t *testing.T) {
+		resp := &apolloSearchResponse{
+			Organizations: []apolloSearchOrg{
+				{ID: "org_1", Name: "Acme", PrimaryDomain: apolloStrPtr("acme-world.com")},
+				{ID: "org_2", Name: "Acme Holding", PrimaryDomain: apolloStrPtr("acme.com")},
+			},
+		}
+
+		match, ok := selectUniqueApolloOrg("Acme", resp)
+		assert.False(t, ok)
+		assert.Nil(t, match)
+	})
+
+	t.Run("domainless_single_match_returns_no_candidate", func(t *testing.T) {
+		resp := &apolloSearchResponse{
+			Organizations: []apolloSearchOrg{
+				{ID: "org_1", Name: "STAT-DX LIFE SL", PrimaryDomain: nil, WebsiteURL: nil, BlogURL: nil},
+			},
+		}
+
+		match, ok := selectUniqueApolloOrg("STAT-Dx Life S.L.", resp)
 		assert.False(t, ok)
 		assert.Nil(t, match)
 	})
@@ -1652,4 +1891,210 @@ func TestBuildOrgSearchFindings_EnrichedDistinctPrimaryDomain(t *testing.T) {
 	require.Len(t, byVal["acme-mail.com"].Confidences, 1)
 	assert.Equal(t, confApolloOrgSearchEmail, byVal["acme-mail.com"].Confidences[0].Score)
 	assert.True(t, plugins.NeedsReview(byVal["acme-mail.com"]))
+}
+
+func TestApolloPlugin_Run_LiveProbeFixtures(t *testing.T) {
+	type expectedFinding struct {
+		field       string
+		score       int
+		needsReview bool
+		suborg      string
+	}
+	type searchPayload struct {
+		QOrgName string `json:"q_organization_name"`
+		Page     int    `json:"page"`
+		PerPage  int    `json:"per_page"`
+	}
+
+	cases := []struct {
+		name             string
+		input            plugins.Input
+		wantSearchQuery  string
+		wantSearchCalls  int32
+		wantEnrichCalls  int32
+		wantEnrichDomain string
+		searchBody       string
+		enrichBody       string
+		wantFindings     map[string]expectedFinding
+	}{
+		{
+			name:             "parse_biosciences_inc",
+			input:            plugins.Input{OrgName: "Parse Biosciences Inc."},
+			wantSearchQuery:  "Parse Biosciences",
+			wantSearchCalls:  1,
+			wantEnrichCalls:  1,
+			wantEnrichDomain: "parsebiosciences.com",
+			searchBody: `{"organizations":[` +
+				`{"id":"5da6b70a","name":"Parse Biosciences","primary_domain":"parsebiosciences.com"},` +
+				`{"id":"6727f6a4","name":"Parse Biosciences","primary_domain":null,"website_url":null,"blog_url":null}` +
+				`]}`,
+			enrichBody: `{"organization":{"primary_domain":"parsebiosciences.com"}}`,
+			wantFindings: map[string]expectedFinding{
+				"parsebiosciences.com": {field: "primary_domain", score: 55, needsReview: true},
+			},
+		},
+		{
+			name:             "verogen_inc",
+			input:            plugins.Input{OrgName: "Verogen, Inc."},
+			wantSearchQuery:  "Verogen",
+			wantSearchCalls:  1,
+			wantEnrichCalls:  1,
+			wantEnrichDomain: "verogen.com",
+			searchBody:       `{"organizations":[{"id":"org_verogen","name":"Verogen, Inc.","primary_domain":"verogen.com"}]}`,
+			enrichBody: `{"organization":{"primary_domain":"verogen.com","personnel_domains":null,"suborganizations":[` +
+				`{"name":"GED Match","website_url":null},` +
+				`{"name":"Match DNA","website_url":"http://www.matchdna.com"},` +
+				`{"name":"GEDmatch, Inc.","website_url":"http://www.gedmatch.com"}` +
+				`]}}`,
+			wantFindings: map[string]expectedFinding{
+				"verogen.com":  {field: "primary_domain", score: 55, needsReview: true},
+				"matchdna.com": {field: "suborganization", score: 45, needsReview: true, suborg: "Match DNA"},
+				"gedmatch.com": {field: "suborganization", score: 45, needsReview: true, suborg: "GEDmatch, Inc."},
+			},
+		},
+		{
+			name:            "stat_dx_life_sl",
+			input:           plugins.Input{OrgName: "STAT-Dx Life S.L."},
+			wantSearchQuery: "STAT-Dx Life",
+			wantSearchCalls: 1,
+			wantEnrichCalls: 0,
+			searchBody:      `{"organizations":[{"id":"org_statdx","name":"STAT-DX LIFE SL","primary_domain":null,"website_url":null,"blog_url":null}]}`,
+			wantFindings:    nil,
+		},
+		{
+			name:             "genoox_rebrand",
+			input:            plugins.Input{OrgName: "Genoox"},
+			wantSearchQuery:  "Genoox",
+			wantSearchCalls:  1,
+			wantEnrichCalls:  1,
+			wantEnrichDomain: "genoox.com",
+			searchBody:       `{"organizations":[{"id":"org_genoox","name":"Franklin by QIAGEN","primary_domain":"genoox.com","website_url":"http://www.genoox.com"}]}`,
+			enrichBody:       `{"organization":{"primary_domain":"genoox.com"}}`,
+			wantFindings: map[string]expectedFinding{
+				"genoox.com": {field: "primary_domain", score: 55, needsReview: true},
+			},
+		},
+		{
+			name:             "qiagen_domain_anchored_suborganizations",
+			input:            plugins.Input{OrgName: "QIAGEN", Domain: "qiagen.com"},
+			wantSearchCalls:  0,
+			wantEnrichCalls:  1,
+			wantEnrichDomain: "qiagen.com",
+			enrichBody: `{"organization":{"primary_domain":"qiagen.com","suborganizations":[` +
+				`{"name":"QIAGEN Duplicate","website_url":"https://www.qiagen.com"},` +
+				`{"name":"Genoox","website_url":"http://www.genoox.com"},` +
+				`{"name":"Parse Biosciences","website_url":"https://www.parsebiosciences.com"},` +
+				`{"name":"Verogen, Inc.","website_url":"https://verogen.com"}` +
+				`]}}`,
+			wantFindings: map[string]expectedFinding{
+				"qiagen.com":           {field: "primary_domain", score: 85, needsReview: false},
+				"genoox.com":           {field: "suborganization", score: 45, needsReview: true, suborg: "Genoox"},
+				"parsebiosciences.com": {field: "suborganization", score: 45, needsReview: true, suborg: "Parse Biosciences"},
+				"verogen.com":          {field: "suborganization", score: 45, needsReview: true, suborg: "Verogen, Inc."},
+			},
+		},
+		{
+			name:            "acme_corp_broad_multi_tie_per_page_100",
+			input:           plugins.Input{OrgName: "Acme Corp"},
+			wantSearchQuery: "Acme",
+			wantSearchCalls: 1,
+			wantEnrichCalls: 0,
+			searchBody: `{"organizations":[` +
+				`{"id":"org_1","name":"Acme","primary_domain":"acme-1.com"},` +
+				`{"id":"org_2","name":"Acme","primary_domain":"acme-2.com"},` +
+				`{"id":"org_3","name":"Acme","primary_domain":"acme-3.com"},` +
+				`{"id":"org_4","name":"Acme","primary_domain":"acme-4.com"},` +
+				`{"id":"org_5","name":"Acme","primary_domain":"acme-5.com"},` +
+				`{"id":"org_6","name":"Acme","primary_domain":"acme-6.com"},` +
+				`{"id":"org_7","name":"Acme","primary_domain":"acme-7.com"},` +
+				`{"id":"org_stub","name":"Acme","primary_domain":null}` +
+				`]}`,
+			wantFindings: nil,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("APOLLO_API_KEY", "test-key")
+
+			var (
+				mu             sync.Mutex
+				gotSearch      searchPayload
+				searchDecodeOK bool
+				gotEnrichDom   string
+				searchCalls    atomic.Int32
+				enrichCalls    atomic.Int32
+			)
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/api/v1/mixed_companies/search":
+					searchCalls.Add(1)
+					var payload searchPayload
+					err := json.NewDecoder(r.Body).Decode(&payload)
+					mu.Lock()
+					gotSearch = payload
+					searchDecodeOK = err == nil
+					mu.Unlock()
+					_, _ = w.Write([]byte(tc.searchBody))
+				case "/api/v1/organizations/enrich":
+					enrichCalls.Add(1)
+					mu.Lock()
+					gotEnrichDom = r.URL.Query().Get("domain")
+					mu.Unlock()
+					if tc.enrichBody == "" {
+						http.Error(w, "unexpected enrich call", http.StatusInternalServerError)
+						return
+					}
+					_, _ = w.Write([]byte(tc.enrichBody))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			p := newNoRetryTestPlugin(t, srv.URL)
+			findings, err := p.Run(context.Background(), tc.input)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantSearchCalls, searchCalls.Load())
+			assert.Equal(t, tc.wantEnrichCalls, enrichCalls.Load())
+
+			mu.Lock()
+			if tc.wantSearchCalls > 0 {
+				assert.True(t, searchDecodeOK)
+				assert.Equal(t, tc.wantSearchQuery, gotSearch.QOrgName)
+				assert.Equal(t, 1, gotSearch.Page)
+				assert.Equal(t, 100, gotSearch.PerPage)
+			}
+			if tc.wantEnrichCalls > 0 {
+				assert.Equal(t, tc.wantEnrichDomain, gotEnrichDom)
+			}
+			mu.Unlock()
+
+			if tc.wantFindings == nil {
+				assert.Nil(t, findings)
+				return
+			}
+
+			byVal := findingsByValue(t, findings)
+			require.Len(t, byVal, len(tc.wantFindings))
+			for domain, want := range tc.wantFindings {
+				f, ok := byVal[domain]
+				require.True(t, ok, "expected finding for %q", domain)
+				assert.Equal(t, plugins.FindingDomain, f.Type)
+				assert.Equal(t, "apollo", f.Source)
+				assert.Equal(t, tc.input.OrgName, f.Data["org"])
+				assert.Equal(t, want.field, f.Data["field"])
+				if want.suborg != "" {
+					assert.Equal(t, want.suborg, f.Data["suborg"])
+				} else {
+					assert.NotContains(t, f.Data, "suborg")
+				}
+				require.Len(t, f.Confidences, 1)
+				assert.Equal(t, want.score, f.Confidences[0].Score, "score for %q", domain)
+				assert.Equal(t, want.needsReview, plugins.NeedsReview(f), "NeedsReview for %q", domain)
+			}
+		})
+	}
 }
