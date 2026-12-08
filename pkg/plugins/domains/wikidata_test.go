@@ -25,6 +25,9 @@ type wikidataTestResponses struct {
 	relationships []map[string]any
 	discovery     map[string][]map[string]any
 	failSPARQL    map[string]int
+	onSPARQL      func(property string)
+	failSearch    int
+	failEntities  map[string]int
 	claims        []map[string]any
 	entityLabels  map[string]string
 }
@@ -85,6 +88,10 @@ func newWikidataPluginWithRecorder(t *testing.T, responses wikidataTestResponses
 
 		switch action {
 		case "wbsearchentities":
+			if responses.failSearch != 0 {
+				w.WriteHeader(responses.failSearch)
+				return
+			}
 			results := make([]entitySearchResult, 0, len(responses.companies))
 			for _, company := range responses.companies {
 				results = append(results, entitySearchResult{ID: bindingEntityID(company, "entity")})
@@ -92,11 +99,18 @@ func newWikidataPluginWithRecorder(t *testing.T, responses wikidataTestResponses
 			require.NoError(t, json.NewEncoder(w).Encode(entitySearchResponse{Search: results}))
 			return
 		case "wbgetentities":
+			if status := responses.failEntities[request.URL.Query().Get("props")]; status != 0 {
+				w.WriteHeader(status)
+				return
+			}
 			writeEntityDocuments(t, w, responses.companies, responses.claims, responses.entityLabels, request.URL.Query().Get("ids"))
 			return
 		}
 
 		property := sparqlDiscoveryProperty(request.URL.Query().Get("query"))
+		if responses.onSPARQL != nil {
+			responses.onSPARQL(property)
+		}
 		if status := responses.failSPARQL[property]; status != 0 {
 			w.WriteHeader(status)
 			return
@@ -621,7 +635,7 @@ func TestWikidataPlugin_DiscoverEntityIDs_QuerySelfLoopPartialAndNoCache(t *test
 		assert.NotEmpty(t, discoveryQuery("Q248", wdPropertyParent))
 	})
 
-	t.Run("strips self-loops with partial=false", func(t *testing.T) {
+	t.Run("strips self-loops with nil partialErr", func(t *testing.T) {
 		for _, tc := range []struct {
 			disc map[string][]map[string]any
 			want []string
@@ -630,21 +644,23 @@ func TestWikidataPlugin_DiscoverEntityIDs_QuerySelfLoopPartialAndNoCache(t *test
 			{map[string][]map[string]any{wdPropertyOwner: {discoveryResult("Q1")}}, []string{}},
 		} {
 			plugin, _ := newWikidataPlugin(t, wikidataTestResponses{discovery: tc.disc})
-			ids, partial, err := plugin.discoverEntityIDs(context.Background(), "Q1")
+			ids, partialErr, err := plugin.discoverEntityIDs(context.Background(), "Q1")
 			require.NoError(t, err)
-			assert.False(t, partial)
+			assert.NoError(t, partialErr)
 			assert.Equal(t, tc.want, ids)
 		}
 	})
 
-	t.Run("partial SPARQL failures (1/3 and 2/3) return partial=true and skip cache", func(t *testing.T) {
+	t.Run("partial SPARQL failures (1/3 and 2/3) return partialErr and skip cache", func(t *testing.T) {
 		oneFail, _ := newWikidataPlugin(t, wikidataTestResponses{
 			failSPARQL: map[string]int{wdPropertySubsidiary: http.StatusBadRequest},
 			discovery:  map[string][]map[string]any{wdPropertyParent: {discoveryResult("Q2")}, wdPropertyOwner: {discoveryResult("Q3")}},
 		})
-		ids, partial, err := oneFail.discoverEntityIDs(context.Background(), "Q1")
+		ids, partialErr, err := oneFail.discoverEntityIDs(context.Background(), "Q1")
 		require.NoError(t, err)
-		assert.True(t, partial)
+		assert.Error(t, partialErr)
+		assert.ErrorContains(t, partialErr, wdPropertySubsidiary)
+		assert.ErrorContains(t, partialErr, "unexpected status: 400")
 		assert.Equal(t, []string{"Q2", "Q3"}, ids)
 
 		plugin, requestCount := newWikidataPlugin(t, wikidataTestResponses{
@@ -653,9 +669,12 @@ func TestWikidataPlugin_DiscoverEntityIDs_QuerySelfLoopPartialAndNoCache(t *test
 			discovery:  map[string][]map[string]any{wdPropertyOwner: {discoveryResult("Q2")}},
 			claims:     []map[string]any{websiteResult("Q2", "W1", "https://owned.example", false), ownerResult("Q2", "O1", "Q1", "Acme Holdings", "", "", false)},
 		})
-		ids, partial, err = plugin.discoverEntityIDs(context.Background(), "Q1")
+		ids, partialErr, err = plugin.discoverEntityIDs(context.Background(), "Q1")
 		require.NoError(t, err)
-		assert.True(t, partial)
+		assert.Error(t, partialErr)
+		assert.ErrorContains(t, partialErr, wdPropertySubsidiary)
+		assert.ErrorContains(t, partialErr, wdPropertyParent)
+		assert.ErrorContains(t, partialErr, "unexpected status: 400")
 		assert.Equal(t, []string{"Q2"}, ids)
 
 		before := requestCount()
@@ -671,18 +690,177 @@ func TestWikidataPlugin_DiscoverEntityIDs_QuerySelfLoopPartialAndNoCache(t *test
 		assert.Equal(t, afterFirst-before, requestCount()-afterFirst, "partial discovery results must not be cached")
 	})
 
-	t.Run("all 3 failing returns error and Run returns nil", func(t *testing.T) {
+	t.Run("all 3 failing returns error and Run propagates error", func(t *testing.T) {
 		plugin, _ := newWikidataPlugin(t, wikidataTestResponses{
 			companies:  []map[string]any{companyResult("Q1", wikidataMatchLabel, "https://acme.example")},
 			failSPARQL: map[string]int{wdPropertySubsidiary: http.StatusBadRequest, wdPropertyParent: http.StatusBadRequest, wdPropertyOwner: http.StatusBadRequest},
 		})
-		ids, partial, err := plugin.discoverEntityIDs(context.Background(), "Q1")
+		ids, partialErr, err := plugin.discoverEntityIDs(context.Background(), "Q1")
 		assert.ErrorContains(t, err, "all relationship discovery queries failed")
-		assert.False(t, partial)
+		assert.ErrorContains(t, err, "unexpected status: 400")
+		assert.NoError(t, partialErr)
 		assert.Nil(t, ids)
 		findings, runErr := plugin.Run(context.Background(), plugins.Input{OrgName: "Acme Holdings"})
-		assert.NoError(t, runErr)
+		assert.ErrorContains(t, runErr, "all relationship discovery queries failed")
+		assert.ErrorContains(t, runErr, "unexpected status: 400")
 		assert.Nil(t, findings)
+	})
+}
+
+func TestWikidataPlugin_Run_PropagatesUpstreamErrorsAndReturnsNilOnNoMatch(t *testing.T) {
+	withSearchError := basicWikidataResponses()
+	withSearchError.failSearch = http.StatusBadRequest
+
+	withResolveEntitiesError := basicWikidataResponses()
+	withResolveEntitiesError.failEntities = map[string]int{
+		"labels|aliases|claims": http.StatusBadRequest,
+	}
+
+	withEvidenceEntitiesError := basicWikidataResponses()
+	withEvidenceEntitiesError.failEntities = map[string]int{
+		"labels|claims": http.StatusBadRequest,
+	}
+
+	withPartialZeroDiscovered := wikidataTestResponses{
+		companies:  []map[string]any{companyResult("Q1", wikidataMatchLabel, "https://acme.example")},
+		discovery:  map[string][]map[string]any{},
+		failSPARQL: map[string]int{wdPropertyOwner: http.StatusBadRequest},
+	}
+
+	withPartialSuppressedFindings := basicWikidataResponses()
+	withPartialSuppressedFindings.relationships = nil
+	withPartialSuppressedFindings.discovery = map[string][]map[string]any{
+		wdPropertySubsidiary: {discoveryResult("Q2")},
+	}
+	withPartialSuppressedFindings.failSPARQL = map[string]int{
+		wdPropertyOwner: http.StatusBadRequest,
+	}
+	withPartialSuppressedFindings.claims[0]["end"] = wikidataLiteral("2020-01-01T00:00:00Z")
+
+	tests := []struct {
+		name            string
+		responses       wikidataTestResponses
+		wantErrContains []string
+		wantEntityProps string
+	}{
+		{
+			name:            "wbsearchentities HTTP error propagates",
+			responses:       withSearchError,
+			wantErrContains: []string{"unexpected status: 400"},
+		},
+		{
+			name:            "wbgetentities resolveCompany HTTP error propagates",
+			responses:       withResolveEntitiesError,
+			wantErrContains: []string{"unexpected status: 400"},
+			wantEntityProps: "labels|aliases|claims",
+		},
+		{
+			name:            "wbgetentities collectEvidence HTTP error propagates",
+			responses:       withEvidenceEntitiesError,
+			wantErrContains: []string{"unexpected status: 400"},
+			wantEntityProps: "labels|claims",
+		},
+		{
+			name:            "partial SPARQL failure with zero discovered entities returns error",
+			responses:       withPartialZeroDiscovered,
+			wantErrContains: []string{"partial discovery", wdPropertyOwner, "unexpected status: 400"},
+		},
+		{
+			name:            "partial SPARQL failure with suppressed findings returns error",
+			responses:       withPartialSuppressedFindings,
+			wantErrContains: []string{"partial discovery", wdPropertyOwner, "unexpected status: 400"},
+			wantEntityProps: "labels|claims",
+		},
+		{
+			name:      "empty wbsearchentities returns nil without error",
+			responses: wikidataTestResponses{},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			plugin, recorder := newWikidataPluginWithRecorder(t, tc.responses)
+			findings, err := plugin.Run(context.Background(), plugins.Input{OrgName: "Acme Holdings"})
+			assert.Nil(t, findings)
+			if len(tc.wantErrContains) > 0 {
+				require.Error(t, err)
+				for _, substr := range tc.wantErrContains {
+					assert.ErrorContains(t, err, substr)
+				}
+				_, cached := cachedWikidataFindings(plugin.apiCache, wikidataCacheKey("Acme Holdings", ""))
+				assert.False(t, cached)
+			} else {
+				require.NoError(t, err)
+				assert.GreaterOrEqual(t, recorder.requestCount(), 1)
+			}
+			if tc.wantEntityProps != "" {
+				assert.NotEmpty(t, recorder.batchesForProps(tc.wantEntityProps))
+			}
+		})
+	}
+
+	t.Run("canceled context error unwraps via errors.Is", func(t *testing.T) {
+		plugin, _ := newWikidataPlugin(t, basicWikidataResponses())
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		findings, err := plugin.Run(ctx, plugins.Input{OrgName: "Acme Holdings"})
+		assert.Nil(t, findings)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, context.Canceled)
+	})
+
+	t.Run("partial discovery with canceled context wraps context.Canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		responses := wikidataTestResponses{
+			companies: []map[string]any{companyResult("Q1", wikidataMatchLabel, "https://acme.example")},
+			discovery: map[string][]map[string]any{},
+			onSPARQL: func(property string) {
+				if property == wdPropertyParent {
+					cancel()
+				}
+			},
+		}
+		plugin, _ := newWikidataPlugin(t, responses)
+
+		findings, err := plugin.Run(ctx, plugins.Input{OrgName: "Acme Holdings"})
+		assert.Nil(t, findings)
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "partial discovery")
+		assert.ErrorIs(t, err, context.Canceled)
+		_, cached := cachedWikidataFindings(plugin.apiCache, wikidataCacheKey("Acme Holdings", ""))
+		assert.False(t, cached)
+	})
+
+	t.Run("all relationship discovery queries fail with canceled context wraps context.Canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		responses := wikidataTestResponses{
+			companies: []map[string]any{companyResult("Q1", wikidataMatchLabel, "https://acme.example")},
+			discovery: map[string][]map[string]any{},
+			failSPARQL: map[string]int{
+				wdPropertySubsidiary: http.StatusBadRequest,
+				wdPropertyParent:     http.StatusBadRequest,
+			},
+			onSPARQL: func(property string) {
+				if property == wdPropertyParent {
+					cancel()
+				}
+			},
+		}
+		plugin, _ := newWikidataPlugin(t, responses)
+
+		findings, err := plugin.Run(ctx, plugins.Input{OrgName: "Acme Holdings"})
+		assert.Nil(t, findings)
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "all relationship discovery queries failed")
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.ErrorContains(t, err, "unexpected status: 400")
+		_, cached := cachedWikidataFindings(plugin.apiCache, wikidataCacheKey("Acme Holdings", ""))
+		assert.False(t, cached)
 	})
 }
 

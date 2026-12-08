@@ -3,6 +3,7 @@ package domains
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -203,31 +204,31 @@ func normalizeKnownDomain(domain string) string {
 func (p *WikidataPlugin) discoverEntityIDs(
 	ctx context.Context,
 	targetID string,
-) ([]string, bool, error) {
+) ([]string, error, error) {
 	properties := []string{wdPropertySubsidiary, wdPropertyParent, wdPropertyOwner}
 	entityIDs := []string{}
-	failedQueries := 0
+	var queryErrs []error
 	for _, property := range properties {
 		query := discoveryQuery(targetID, property)
 		if query == "" {
-			return nil, false, fmt.Errorf("invalid Wikidata entity ID %q", targetID)
+			return nil, nil, fmt.Errorf("invalid Wikidata entity ID %q", targetID)
 		}
 		bindings, err := executeSPARQL[discoveryBinding](p, ctx, query)
 		if err != nil {
-			failedQueries++
+			queryErrs = append(queryErrs, fmt.Errorf("%s: %w", property, err))
 			slog.Debug("wikidata: relationship discovery failed", "property", property, "error", err)
 			continue
 		}
 		entityIDs = append(entityIDs, discoveredEntityIDs(bindings)...)
 	}
-	if failedQueries == len(properties) {
-		return nil, false, fmt.Errorf("all relationship discovery queries failed")
+	if len(queryErrs) == len(properties) {
+		return nil, nil, fmt.Errorf("all relationship discovery queries failed: %w", errors.Join(queryErrs...))
 	}
 	entityIDs = slices.DeleteFunc(entityIDs, func(entityID string) bool {
 		return entityID == targetID
 	})
 	slices.Sort(entityIDs)
-	return strutil.Unique(entityIDs), failedQueries > 0, nil
+	return strutil.Unique(entityIDs), errors.Join(queryErrs...), nil
 }
 
 func discoveryQuery(targetID, property string) string {
