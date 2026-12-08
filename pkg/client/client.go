@@ -95,6 +95,40 @@ func (c *Client) PostWithHeaders(ctx context.Context, url string, body []byte, h
 	return c.do(ctx, http.MethodPost, url, body, headers)
 }
 
+// SanitizeErrorText collapses whitespace/control characters and invalid UTF-8
+// in s, redacts any non-empty secrets (including URL-escaped forms) with
+// "REDACTED", and truncates the result to at most maxBytes on a valid UTF-8
+// boundary when maxBytes > 0.
+func SanitizeErrorText(s string, maxBytes int, secrets ...string) string {
+	collapsed := normalizeSnippet(s)
+	if collapsed == "" {
+		return ""
+	}
+
+	var expanded []string
+	seen := make(map[string]struct{}, len(secrets)*3)
+	add := func(raw string) {
+		v := normalizeSnippet(raw)
+		if v == "" {
+			return
+		}
+		if _, ok := seen[v]; ok {
+			return
+		}
+		seen[v] = struct{}{}
+		expanded = append(expanded, v)
+	}
+	for _, secret := range secrets {
+		if secret == "" {
+			continue
+		}
+		addEncodedSecretVariants(secret, add)
+	}
+
+	redacted := redactSnippet(collapsed, expanded, 0, false)
+	return truncateSnippet(redacted, maxBytes)
+}
+
 // do is the shared retry loop for GET and POST requests.
 func (c *Client) do(ctx context.Context, method, url string, body []byte, headers map[string]string) ([]byte, error) {
 	var retryErrs []error
@@ -203,10 +237,14 @@ func readErrorSnippet(body io.Reader, rawURL string, headers http.Header) string
 	if snippet == "" {
 		return ""
 	}
-	if len(snippet) > errorSnippetLimit {
-		snippet = strings.ToValidUTF8(snippet[:errorSnippetLimit], "")
+	return truncateSnippet(snippet, errorSnippetLimit)
+}
+
+func truncateSnippet(s string, maxBytes int) string {
+	if maxBytes > 0 && len(s) > maxBytes {
+		s = strings.ToValidUTF8(s[:maxBytes], "")
 	}
-	return strings.TrimSpace(snippet)
+	return strings.TrimSpace(s)
 }
 
 func extractSecrets(rawURL string, headers http.Header) []string {
@@ -244,12 +282,20 @@ func extractParsedQuerySecrets(q url.Values, add func(string)) {
 			continue
 		}
 		for _, value := range values {
-			add(value)
-			escaped := url.QueryEscape(value)
-			add(escaped)
-			add(strings.ReplaceAll(escaped, "+", "%20"))
+			addEncodedSecretVariants(value, add)
 		}
 	}
+}
+
+func addEncodedSecretVariants(value string, add func(string)) {
+	normalized := normalizeSnippet(value)
+	if normalized == "" {
+		return
+	}
+	add(normalized)
+	escaped := url.QueryEscape(value)
+	add(escaped)
+	add(strings.ReplaceAll(escaped, "+", "%20"))
 }
 
 func extractRawQuerySecrets(rawQuery string, add func(string)) {

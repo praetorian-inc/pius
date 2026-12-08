@@ -100,15 +100,6 @@ func getRegistrableLabel(domain string) (string, error) {
 	return registrableDomainLabel, nil
 }
 
-func canonicalizeDomain(domain string) (string, error) {
-	domain = normalizeDomain(domain)
-	ascii, err := idna.Lookup.ToASCII(domain)
-	if err != nil {
-		return "", err
-	}
-	return strings.ToLower(ascii), nil
-}
-
 func (p *DNSICANNBrutePlugin) icannSuffixes() map[string]struct{} {
 	if p.suffixes != nil {
 		return p.suffixes

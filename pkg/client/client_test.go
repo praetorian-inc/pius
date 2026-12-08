@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -735,4 +736,52 @@ func TestClient_Get_StripsControlCharactersAndInvalidUTF8(t *testing.T) {
 		assert.NotContains(t, errMsg, ctrl)
 	}
 	assert.Contains(t, errMsg, "detail")
+}
+
+func TestSanitizeErrorText(t *testing.T) {
+	const special = "my secret+key/1"
+	escaped := url.QueryEscape(special)
+	pct20 := strings.ReplaceAll(escaped, "+", "%20")
+	longASCII := strings.Repeat("a", 400)
+
+	tests := []struct {
+		name     string
+		input    string
+		maxBytes int
+		secrets  []string
+		want     string
+	}{
+		{"empty_and_control_only", " \t\n\r\x00\x1b ", 256, []string{"some-secret"}, ""},
+		{"control_chars_and_utf8_cap", "bad\t\n\x1b[31m\x00 \xff\xfe  detail🔑tail", 17, nil, "bad [31m detail"},
+		{"redacts_raw_and_short_secret", "invalid key abc123 rejected", 256, []string{"abc123"}, "invalid key REDACTED rejected"},
+		{"redacts_url_escaped_and_percent20", "err: " + escaped + " and " + pct20 + " end", 256, []string{special}, "err: REDACTED and REDACTED end"},
+		{"redacts_secret_straddling_max_bytes", strings.Repeat("x", 20) + "secret-apollo-99999 tail", 24, []string{"secret-apollo-99999"}, strings.Repeat("x", 20) + "REDA"},
+		{"max_bytes_zero_unbounded", longASCII, 0, nil, longASCII},
+		{"ignores_whitespace_only_secrets", "C+++ %20%20%20 +", 256, []string{"", "   ", "\t\n", "\x00\x1b"}, "C+++ %20%20%20 +"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := client.SanitizeErrorText(tc.input, tc.maxBytes, tc.secrets...)
+			assert.True(t, utf8.ValidString(got), "sanitized error text must be valid UTF-8")
+			if tc.maxBytes > 0 {
+				assert.LessOrEqual(t, len(got), tc.maxBytes)
+			}
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestClient_Get_IgnoresWhitespaceOnlyQuerySecret(t *testing.T) {
+	// ?key=+++ decodes to "   " (raw len 3 < minSecretLen, so extractRawQuerySecrets skips it),
+	// while url.QueryEscape("   ") replaced with %20 is "%20%20%20" (len 9 >= minSecretLen).
+	// Whitespace-only secrets must not inject %20%20%20 into the redaction list.
+	errMsg, serverURL := do422Get(t, "?key=+++", nil, func(_ *http.Request) string {
+		return "validation failed: literal %20%20%20 token"
+	})
+
+	snippet, ok := strings.CutPrefix(errMsg, "unexpected status 422 from "+serverURL+"?key=REDACTED: ")
+	require.True(t, ok, "expected body snippet after sanitized URL in %q", errMsg)
+	assert.Contains(t, snippet, "literal %20%20%20 token")
+	assert.NotContains(t, snippet, "REDACTED")
 }
