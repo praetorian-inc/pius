@@ -16,16 +16,16 @@ flowchart LR
 
 1. **Resolve the organization.** Search results are checked against labels, aliases, and official names. A supplied domain is a strong disambiguator. If the best match is tied, the plugin returns nothing rather than choosing an arbitrary Wikidata item.
 2. **Find candidate entities.** Three small SPARQL queries run against Wikidata (capped at 500 candidates each, with self-loops filtered out):
-   - the target lists the candidate as a subsidiary (`P355`)
+   - the target lists the candidate as a subsidiary via truthy `wdt:P355`
    - the candidate lists the target as its parent organization (`P749`)
    - the candidate lists the target as its owner (`P127`) via a `wikibase:BestRank` statement with no past end time (`P582`) and an official website (`P856`)
 3. **Fetch the evidence.** The plugin retrieves `labels|claims` for the target and discovered candidates in batches of 25 items, including ranks, date and proportion qualifiers, and references. It does not eagerly fetch labels for competing third-party owners because conflicting items are suppressed below the noise floor.
 4. **Evaluate locally.**
-   - **Rank precedence:** `PreferredRank` precedence is applied to `P749` and `P127` statements only (deprecated statements are always ignored). `P355` and `P856` do not collapse to preferred rank so that all current regional official websites are preserved.
+   - **Rank precedence:** `PreferredRank` precedence is applied to `P749` and `P127` statements only (deprecated statements are always ignored). Local statement evaluation does not collapse `P355` or `P856` to preferred rank so that all current regional official websites are preserved (note that `P355` SPARQL discovery still uses Wikidata's truthy `wdt:P355` predicate).
    - **Direct-child reconciliation:** Competing current `P749` or `P127` affiliations are ignored only when they point to the target or to a verified direct `P355`/`P749` subsidiary of the target (strictly 1 level; `P127`-only entities never qualify as verified subsidiaries).
-   - **Noise floor:** Deprecated, future, ended, and unreconciled conflicting relationships score below `ConfidenceLow` (**35**) and are suppressed rather than emitted at `0` or `10`.
+   - **Noise floor:** Deprecated, future, ended (including `P582` `somevalue` unknown end dates, which fail closed as ended), and unreconciled conflicting relationships score below `ConfidenceLow` (**35**) and are suppressed rather than emitted at `0` or `10`.
    - **Owned-property (`P127`-only) filters:** Candidates backed solely by `P127` are suppressed if any usable `P127` claim carries a `P1107` (proportion) qualifier that is `< 50%` (unit-normalized across ratio `"1"` in `(0, 1]` and percentage `Q11229` in `(0, 100]`, failing closed on malformed, multi-value, non-value, or unknown-unit qualifiers), or if `P31` (instance of) includes non-web/physical/IP noise classes (TLDs, patents, buildings, shopping centers).
-5. **Extract and validate domains.** A candidate must have a current `http`/`https` official website (`P856`) with a valid ASCII hostname (non-IP, valid labels, alphabetic or punycode TLD). For `P127`-only findings, URLs matching the target's active `P856` root domains or excluded archival/app-store/social/wiki/code platforms are skipped. Duplicate domains resolve deterministically: `P355`/`P749` (`relationship_type: "subsidiary"`) always beats `P127`-only (`relationship_type: "owned"`), then higher score, then lower Wikidata ID.
+5. **Extract and validate domains.** A candidate must have a current `http`/`https` official website (`P856`). Hostnames are validated and Unicode IDNs are canonicalized to ASCII/punycode via `idna.Lookup.ToASCII` (rejecting IP literals, invalid/overlong labels, and non-alphabetic/non-punycode TLDs). For `P127`-only findings, URLs matching the target's active `P856` root domains or excluded archival/app-store/social/wiki/code platforms are skipped. Duplicate domains resolve deterministically: `P355`/`P749` (`relationship_type: "subsidiary"`) always beats `P127`-only (`relationship_type: "owned"`), then higher score, then lower Wikidata ID.
 
 ## Corroboration and confidence
 
@@ -59,4 +59,4 @@ The plugin deliberately splits work between two public Wikidata endpoints:
   - Used only for the three relationship discovery lookups (`P355`, `P749`, and filtered `P127`), capped at 500 candidates each.
   - SPARQL is needed to discover items that point to the target, but broad statement queries are avoided because they are slower and more likely to be rate-limited.
 
-Completed findings use Pius's 24-hour Wikidata cache. Transient `429` and `5xx` responses are retried up to three times; malformed or incomplete evidence does not produce a finding.
+Completed findings use Pius's 24-hour Wikidata cache; partial discovery runs (where one or two SPARQL discovery queries fail) are not cached. Transient `429` and `5xx` responses are retried up to three times; malformed or incomplete evidence does not produce a finding.

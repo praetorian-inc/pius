@@ -165,6 +165,9 @@ func endedRelationshipDateNote(claims []relationshipClaim) string {
 			latestEnd = claim.end
 		}
 	}
+	if latestEnd.IsZero() {
+		return "Wikidata records this relationship as ended."
+	}
 	return fmt.Sprintf("Wikidata records this relationship as ended on %s.", formatWikidataDate(latestEnd))
 }
 
@@ -184,6 +187,9 @@ func classifyClaim(claim datedClaim, now time.Time) claimState {
 	}
 	if !claim.start.IsZero() && claim.start.After(now) {
 		return claimFuture
+	}
+	if claim.endedUnknown {
+		return claimEnded
 	}
 	if claim.end.IsZero() {
 		return claimOpenEnded
@@ -249,9 +255,15 @@ func endedRelationshipConflicts(usable, ended []relationshipClaim) bool {
 
 	latestEnd := time.Time{}
 	for _, claim := range ended {
+		if claim.endedUnknown {
+			return true
+		}
 		if claim.end.After(latestEnd) {
 			latestEnd = claim.end
 		}
+	}
+	if latestEnd.IsZero() {
+		return true
 	}
 	for _, claim := range usable {
 		if !claim.start.IsZero() && claim.start.After(latestEnd) {

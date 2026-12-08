@@ -132,7 +132,7 @@ func (p *WikidataPlugin) Run(ctx context.Context, input plugins.Input) ([]plugin
 	}
 
 	findings := p.buildFindings(orgName, target, evidence)
-	if apiCache != nil {
+	if apiCache != nil && !evidence.partial {
 		apiCache.Set(cacheKey, findings)
 	}
 	return findings, nil
@@ -160,12 +160,12 @@ func (p *WikidataPlugin) collectEvidence(
 	ctx context.Context,
 	targetID string,
 ) (wikidataEvidence, error) {
-	entityIDs, err := p.discoverEntityIDs(ctx, targetID)
+	entityIDs, partial, err := p.discoverEntityIDs(ctx, targetID)
 	if err != nil {
 		return wikidataEvidence{}, err
 	}
 	if len(entityIDs) == 0 {
-		return wikidataEvidence{}, nil
+		return wikidataEvidence{partial: partial}, nil
 	}
 
 	documentIDs := strutil.Unique(append([]string{targetID}, entityIDs...))
@@ -177,6 +177,7 @@ func (p *WikidataPlugin) collectEvidence(
 	return wikidataEvidence{
 		entities:          buildEntityEvidence(targetID, entityIDs, documents),
 		targetRootDomains: extractTargetRootDomains(documents[targetID], p.currentTime()),
+		partial:           partial,
 	}, nil
 }
 
@@ -394,11 +395,12 @@ type entityQuantityValue struct {
 }
 
 type datedClaim struct {
-	statement  string
-	rank       string
-	start      time.Time
-	end        time.Time
-	referenced bool
+	statement    string
+	rank         string
+	start        time.Time
+	end          time.Time
+	endedUnknown bool
+	referenced   bool
 }
 
 type proportionClaim struct {
@@ -438,6 +440,7 @@ type entityEvidence struct {
 type wikidataEvidence struct {
 	entities          []entityEvidence
 	targetRootDomains map[string]struct{}
+	partial           bool
 }
 
 type relationshipAssessment struct {

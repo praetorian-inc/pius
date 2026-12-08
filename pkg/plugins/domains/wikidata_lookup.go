@@ -196,14 +196,14 @@ func normalizeKnownDomain(domain string) string {
 func (p *WikidataPlugin) discoverEntityIDs(
 	ctx context.Context,
 	targetID string,
-) ([]string, error) {
+) ([]string, bool, error) {
 	properties := []string{wdPropertySubsidiary, wdPropertyParent, wdPropertyOwner}
 	entityIDs := []string{}
 	failedQueries := 0
 	for _, property := range properties {
 		query := discoveryQuery(targetID, property)
 		if query == "" {
-			return nil, fmt.Errorf("invalid Wikidata entity ID %q", targetID)
+			return nil, false, fmt.Errorf("invalid Wikidata entity ID %q", targetID)
 		}
 		bindings, err := executeSPARQL[discoveryBinding](p, ctx, query)
 		if err != nil {
@@ -214,13 +214,13 @@ func (p *WikidataPlugin) discoverEntityIDs(
 		entityIDs = append(entityIDs, discoveredEntityIDs(bindings)...)
 	}
 	if failedQueries == len(properties) {
-		return nil, fmt.Errorf("all relationship discovery queries failed")
+		return nil, false, fmt.Errorf("all relationship discovery queries failed")
 	}
 	entityIDs = slices.DeleteFunc(entityIDs, func(entityID string) bool {
 		return entityID == targetID
 	})
 	slices.Sort(entityIDs)
-	return strutil.Unique(entityIDs), nil
+	return strutil.Unique(entityIDs), failedQueries > 0, nil
 }
 
 func discoveryQuery(targetID, property string) string {
@@ -459,12 +459,19 @@ func websiteClaimsFromDocument(document entityDocument) []websiteClaim {
 
 func datedClaimFromStatement(statement entityStatement) datedClaim {
 	return datedClaim{
-		statement:  statement.ID,
-		rank:       statement.Rank,
-		start:      statementQualifierTime(statement, wdPropertyStartTime),
-		end:        statementQualifierTime(statement, wdPropertyEndTime),
-		referenced: hasSourceReference(statement.References),
+		statement:    statement.ID,
+		rank:         statement.Rank,
+		start:        statementQualifierTime(statement, wdPropertyStartTime),
+		end:          statementQualifierTime(statement, wdPropertyEndTime),
+		endedUnknown: statementHasUnknownQualifier(statement, wdPropertyEndTime),
+		referenced:   hasSourceReference(statement.References),
 	}
+}
+
+func statementHasUnknownQualifier(statement entityStatement, property string) bool {
+	return slices.ContainsFunc(statement.Qualifiers[property], func(snak entitySnak) bool {
+		return snak.SnakType == "somevalue"
+	})
 }
 
 func hasSourceReference(references []entityReference) bool {
@@ -692,25 +699,28 @@ func extractDomainFromURL(rawURL string) string {
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
 		return ""
 	}
-	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
-	host = strings.TrimPrefix(host, "www.")
-	if net.ParseIP(host) != nil || !isValidASCIIDomain(host) {
+	host := parsed.Hostname()
+	if host == "" || net.ParseIP(host) != nil {
 		return ""
 	}
-	return host
-}
-
-func isValidASCIIDomain(host string) bool {
-	if len(host) == 0 || len(host) > 253 || !strings.Contains(host, ".") {
-		return false
+	ascii, err := canonicalizeDomain(host)
+	if err != nil {
+		return ""
 	}
-	labels := strings.Split(host, ".")
+	ascii = strings.TrimPrefix(ascii, "www.")
+	if ascii == "" || len(ascii) > 253 || !strings.Contains(ascii, ".") || net.ParseIP(ascii) != nil {
+		return ""
+	}
+	labels := strings.Split(ascii, ".")
 	for _, label := range labels {
-		if !isValidASCIILabel(label) {
-			return false
+		if len(label) == 0 || len(label) > 63 {
+			return ""
 		}
 	}
-	return isValidASCIITLD(labels[len(labels)-1])
+	if !isValidASCIITLD(labels[len(labels)-1]) {
+		return ""
+	}
+	return ascii
 }
 
 func isValidASCIITLD(tld string) bool {
@@ -722,24 +732,6 @@ func isValidASCIITLD(tld string) bool {
 	}
 	for i := range len(tld) {
 		if tld[i] < 'a' || tld[i] > 'z' {
-			return false
-		}
-	}
-	return true
-}
-
-func isValidASCIILabel(label string) bool {
-	if len(label) == 0 || len(label) > 63 {
-		return false
-	}
-	if label[0] == '-' || label[len(label)-1] == '-' {
-		return false
-	}
-	for i := range len(label) {
-		b := label[i]
-		isLower := b >= 'a' && b <= 'z'
-		isDigit := b >= '0' && b <= '9'
-		if !isLower && !isDigit && b != '-' {
 			return false
 		}
 	}

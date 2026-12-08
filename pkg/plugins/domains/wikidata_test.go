@@ -20,23 +20,13 @@ import (
 
 var wikidataTestNow = time.Date(2026, time.August, 12, 0, 0, 0, 0, time.UTC)
 
-const (
-	wikidataClaimWebsite    = "website"
-	wikidataClaimParent     = "parent"
-	wikidataClaimSubsidiary = "subsidiary"
-	wikidataClaimOwner      = "owner"
-	wikidataClaimInstanceOf = "instance_of"
-)
-
 type wikidataTestResponses struct {
-	companies           []map[string]any
-	relationships       []map[string]any
-	subsidiaryDiscovery []map[string]any
-	parentDiscovery     []map[string]any
-	ownerDiscovery      []map[string]any
-	failSPARQL          map[string]int
-	claims              []map[string]any
-	entityLabels        map[string]string
+	companies     []map[string]any
+	relationships []map[string]any
+	discovery     map[string][]map[string]any
+	failSPARQL    map[string]int
+	claims        []map[string]any
+	entityLabels  map[string]string
 }
 
 type wikidataTestRecorder struct {
@@ -44,7 +34,6 @@ type wikidataTestRecorder struct {
 	count         int
 	entityBatches [][]string
 	entityProps   []string
-	sparqlQueries []string
 }
 
 func (r *wikidataTestRecorder) requestCount() int {
@@ -57,28 +46,22 @@ func (r *wikidataTestRecorder) batchesForProps(props string) [][]string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	var batches [][]string
-	for i, recordedProps := range r.entityProps {
-		if recordedProps == props {
+	for i, recorded := range r.entityProps {
+		if recorded == props {
 			batches = append(batches, slices.Clone(r.entityBatches[i]))
 		}
 	}
 	return batches
 }
 
-func (r *wikidataTestRecorder) recordedEntityProps() []string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return slices.Clone(r.entityProps)
-}
-
 func (r *wikidataTestRecorder) hasLabelsOnlyRequest() bool {
-	return slices.Contains(r.recordedEntityProps(), "labels")
-}
-
-func (r *wikidataTestRecorder) recordedSPARQLQueries() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return slices.Clone(r.sparqlQueries)
+	return slices.Contains(r.entityProps, "labels")
+}
+
+func testWikidataPlugin() *WikidataPlugin {
+	return &WikidataPlugin{now: func() time.Time { return wikidataTestNow }}
 }
 
 func newWikidataPlugin(t *testing.T, responses wikidataTestResponses) (*WikidataPlugin, func() int) {
@@ -87,60 +70,46 @@ func newWikidataPlugin(t *testing.T, responses wikidataTestResponses) (*Wikidata
 	return plugin, recorder.requestCount
 }
 
-func newWikidataPluginWithRecorder(
-	t *testing.T,
-	responses wikidataTestResponses,
-) (*WikidataPlugin, *wikidataTestRecorder) {
+func newWikidataPluginWithRecorder(t *testing.T, responses wikidataTestResponses) (*WikidataPlugin, *wikidataTestRecorder) {
 	t.Helper()
-
 	recorder := &wikidataTestRecorder{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		action := request.URL.Query().Get("action")
 		recorder.mu.Lock()
 		recorder.count++
-		action := request.URL.Query().Get("action")
-		switch action {
-		case "wbgetentities":
+		if action == "wbgetentities" {
 			recorder.entityBatches = append(recorder.entityBatches, strings.Split(request.URL.Query().Get("ids"), "|"))
 			recorder.entityProps = append(recorder.entityProps, request.URL.Query().Get("props"))
-		case "":
-			recorder.sparqlQueries = append(recorder.sparqlQueries, request.URL.Query().Get("query"))
 		}
 		recorder.mu.Unlock()
 
 		switch action {
 		case "wbsearchentities":
-			writeEntitySearchResults(t, w, responses.companies)
+			results := make([]entitySearchResult, 0, len(responses.companies))
+			for _, company := range responses.companies {
+				results = append(results, entitySearchResult{ID: bindingEntityID(company, "entity")})
+			}
+			require.NoError(t, json.NewEncoder(w).Encode(entitySearchResponse{Search: results}))
 			return
 		case "wbgetentities":
-			writeEntityDocuments(
-				t,
-				w,
-				responses.companies,
-				responses.claims,
-				responses.entityLabels,
-				request.URL.Query().Get("ids"),
-			)
+			writeEntityDocuments(t, w, responses.companies, responses.claims, responses.entityLabels, request.URL.Query().Get("ids"))
 			return
 		}
 
-		query := request.URL.Query().Get("query")
-		property := sparqlDiscoveryProperty(query)
+		property := sparqlDiscoveryProperty(request.URL.Query().Get("query"))
 		if status := responses.failSPARQL[property]; status != 0 {
 			w.WriteHeader(status)
 			return
 		}
-
 		w.Header().Set("Content-Type", "application/sparql-results+json")
-		switch property {
-		case wdPropertySubsidiary:
-			writeWikidataResponse(t, w, discoveryResponse(responses.subsidiaryDiscovery, responses.relationships))
-		case wdPropertyParent:
-			writeWikidataResponse(t, w, discoveryResponse(responses.parentDiscovery, responses.relationships))
-		case wdPropertyOwner:
-			writeWikidataResponse(t, w, discoveryResponse(responses.ownerDiscovery, responses.relationships))
-		default:
-			writeWikidataResponse(t, w, responses.relationships)
+		bindings := responses.relationships
+		if responses.discovery != nil {
+			bindings = responses.discovery[property]
+			if bindings == nil {
+				bindings = []map[string]any{}
+			}
 		}
+		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{"results": map[string]any{"bindings": bindings}}))
 	}))
 	t.Cleanup(server.Close)
 
@@ -168,22 +137,6 @@ func sparqlDiscoveryProperty(query string) string {
 	}
 }
 
-func discoveryResponse(specific, fallback []map[string]any) []map[string]any {
-	if specific != nil {
-		return specific
-	}
-	return fallback
-}
-
-func writeEntitySearchResults(t *testing.T, w http.ResponseWriter, companies []map[string]any) {
-	t.Helper()
-	results := make([]entitySearchResult, 0, len(companies))
-	for _, company := range companies {
-		results = append(results, entitySearchResult{ID: bindingEntityID(company, "entity")})
-	}
-	require.NoError(t, json.NewEncoder(w).Encode(entitySearchResponse{Search: results}))
-}
-
 func writeEntityDocuments(
 	t *testing.T,
 	w http.ResponseWriter,
@@ -194,163 +147,114 @@ func writeEntityDocuments(
 ) {
 	t.Helper()
 	documents := map[string]entityDocument{}
+	ensureDoc := func(id, name string) {
+		if id != "" {
+			if _, ok := documents[id]; !ok {
+				documents[id] = entityDocument{ID: id, Labels: map[string]entityLabel{"en": {Value: name}}}
+			}
+		}
+	}
 	for _, company := range companies {
 		entityID := bindingEntityID(company, "entity")
-		matchKind := bindingValue(company, "matchKind")
 		label := entityLabels[entityID]
-		if label == "" {
-			label = bindingValue(company, "label")
-		}
 		if label == "" {
 			label = "Acme Holdings"
 		}
-		document := entityDocument{ID: entityID}
-		switch matchKind {
-		case wikidataMatchAlias:
-			document.Aliases = map[string][]entityLabel{"en": {{Value: label}}}
-		default:
-			document.Labels = map[string]entityLabel{"en": {Value: label}}
+		doc := entityDocument{ID: entityID}
+		if bindingValue(company, "matchKind") == wikidataMatchAlias {
+			doc.Aliases = map[string][]entityLabel{"en": {{Value: label}}}
+		} else {
+			doc.Labels = map[string]entityLabel{"en": {Value: label}}
 		}
 		if website := bindingValue(company, "website"); website != "" {
-			document.Claims = map[string][]entityStatement{
-				wdPropertyOfficialWebsite: {{
-					Rank:     "normal",
-					MainSnak: entitySnak{SnakType: "value", DataValue: entityDataValue{Value: mustJSON(t, website)}},
-				}},
-			}
+			doc.Claims = map[string][]entityStatement{wdPropertyOfficialWebsite: {stmtStr(t, website, "normal")}}
 		}
-		documents[entityID] = document
+		documents[entityID] = doc
 	}
 	for _, binding := range bindings {
 		entityID := bindingEntityID(binding, "entity")
-		ensureTestDocument(documents, entityID, resolveTestEntityLabel(entityID, binding, entityLabels))
-
-		claimType := bindingValue(binding, "claimType")
-		property := ""
-		claimOwnerID := entityID
-		switch claimType {
-		case wikidataClaimWebsite:
-			property = wdPropertyOfficialWebsite
-		case wikidataClaimParent:
-			property = wdPropertyParent
-			parentID := bindingEntityID(binding, "value")
-			ensureTestDocument(documents, parentID, resolveRelatedEntityLabel(parentID, binding, entityLabels))
-		case wikidataClaimOwner:
-			property = wdPropertyOwner
-			ownerID := bindingEntityID(binding, "value")
-			ensureTestDocument(documents, ownerID, resolveRelatedEntityLabel(ownerID, binding, entityLabels))
-		case wikidataClaimSubsidiary:
-			property = wdPropertySubsidiary
-			claimOwnerID = bindingEntityID(binding, "value")
-			if claimOwnerID == "" {
-				claimOwnerID = "Q1"
-			}
-			ensureTestDocument(documents, claimOwnerID, resolveRelatedEntityLabel(claimOwnerID, binding, entityLabels))
-		case wikidataClaimInstanceOf:
-			property = wdPropertyInstanceOf
+		label := entityLabels[entityID]
+		if label == "" {
+			label = testEntityName(entityID)
 		}
+		ensureDoc(entityID, label)
+
+		property := bindingValue(binding, "property")
 		if property == "" {
 			continue
 		}
-
-		document := documents[claimOwnerID]
-		if document.Claims == nil {
-			document.Claims = make(map[string][]entityStatement)
+		claimOwnerID := entityID
+		switch property {
+		case wdPropertyParent, wdPropertyOwner:
+			ensureDoc(bindingEntityID(binding, "value"), bindingValue(binding, "valueLabel"))
+		case wdPropertySubsidiary:
+			claimOwnerID = "Q1"
 		}
-		document.Claims[property] = append(document.Claims[property], testEntityStatement(t, binding, claimType))
-		documents[claimOwnerID] = document
+
+		doc := documents[claimOwnerID]
+		if doc.Claims == nil {
+			doc.Claims = make(map[string][]entityStatement)
+		}
+		doc.Claims[property] = append(doc.Claims[property], testEntityStatement(t, binding, property))
+		documents[claimOwnerID] = doc
 	}
 
 	requestedIDs := strings.Split(requested, "|")
-	responseDocuments := make(map[string]entityDocument, len(requestedIDs))
+	responseDocs := make(map[string]entityDocument, len(requestedIDs))
 	for _, entityID := range requestedIDs {
-		if document, ok := documents[entityID]; ok {
-			responseDocuments[entityID] = document
+		if doc, ok := documents[entityID]; ok {
+			responseDocs[entityID] = doc
 		}
 	}
-	require.NoError(t, json.NewEncoder(w).Encode(entityResponse{Entities: responseDocuments}))
+	require.NoError(t, json.NewEncoder(w).Encode(entityResponse{Entities: responseDocs}))
 }
 
-func resolveTestEntityLabel(entityID string, binding map[string]any, labels map[string]string) string {
-	if label := labels[entityID]; label != "" {
-		return label
-	}
-	if label := bindingValue(binding, "entityLabel"); label != "" {
-		return label
-	}
-	return testEntityName(entityID)
-}
-
-func resolveRelatedEntityLabel(entityID string, binding map[string]any, labels map[string]string) string {
-	if label := labels[entityID]; label != "" {
-		return label
-	}
-	if label := bindingValue(binding, "valueLabel"); label != "" {
-		return label
-	}
-	return testEntityName(entityID)
-}
-
-func ensureTestDocument(documents map[string]entityDocument, entityID, name string) {
-	if entityID == "" {
-		return
-	}
-	if _, ok := documents[entityID]; ok {
-		return
-	}
-	documents[entityID] = entityDocument{
-		ID:     entityID,
-		Labels: map[string]entityLabel{"en": {Value: name}},
-	}
-}
-
-func testEntityStatement(t *testing.T, binding map[string]any, claimType string) entityStatement {
+func testEntityStatement(t *testing.T, binding map[string]any, property string) entityStatement {
 	t.Helper()
-	value := bindingValue(binding, "value")
-	switch claimType {
-	case wikidataClaimParent, wikidataClaimOwner, wikidataClaimInstanceOf:
-		value = bindingEntityID(binding, "value")
-	case wikidataClaimSubsidiary:
-		value = bindingEntityID(binding, "entity")
+	var statement entityStatement
+	switch property {
+	case wdPropertyOfficialWebsite:
+		statement = stmtStr(t, bindingValue(binding, "value"), "normal")
+	case wdPropertySubsidiary:
+		statement = stmtID(t, bindingEntityID(binding, "entity"), "normal")
+	default:
+		statement = stmtID(t, bindingEntityID(binding, "value"), "normal")
 	}
-
-	rank := bindingValue(binding, "rank")
-	if rank == "" || rank == "http://wikiba.se/ontology#NormalRank" {
-		rank = "normal"
-	}
-
-	statement := entityStatement{
-		ID:         bindingValue(binding, "statement"),
-		Rank:       rank,
-		MainSnak:   entitySnak{SnakType: "value"},
-		Qualifiers: make(map[string][]entitySnak),
-	}
-	if claimType == wikidataClaimWebsite {
-		statement.MainSnak.DataValue.Value = mustJSON(t, value)
-	} else {
-		statement.MainSnak.DataValue.Value = mustJSON(t, entityIDValue{ID: value})
-	}
+	statement.ID = bindingValue(binding, "statement")
 	if start := bindingValue(binding, "start"); start != "" {
-		statement.Qualifiers[wdPropertyStartTime] = []entitySnak{{
-			SnakType:  "value",
-			DataValue: entityDataValue{Value: mustJSON(t, entityTimeValue{Time: start})},
-		}}
+		statement.Qualifiers[wdPropertyStartTime] = []entitySnak{{SnakType: "value", DataValue: entityDataValue{Value: mustJSON(t, entityTimeValue{Time: start})}}}
 	}
 	if end := bindingValue(binding, "end"); end != "" {
-		statement.Qualifiers[wdPropertyEndTime] = []entitySnak{{
-			SnakType:  "value",
-			DataValue: entityDataValue{Value: mustJSON(t, entityTimeValue{Time: end})},
-		}}
-	}
-	if proportions, ok := binding["proportions"].([]entitySnak); ok && len(proportions) > 0 {
-		statement.Qualifiers[wdPropertyProportion] = proportions
+		statement.Qualifiers[wdPropertyEndTime] = []entitySnak{{SnakType: "value", DataValue: entityDataValue{Value: mustJSON(t, entityTimeValue{Time: end})}}}
 	}
 	if bindingValue(binding, "reference") != "" {
-		statement.References = []entityReference{{
-			Snaks: map[string][]entitySnak{wdPropertyReferenceURL: {{SnakType: "value"}}},
-		}}
+		statement.References = []entityReference{{Snaks: map[string][]entitySnak{wdPropertyReferenceURL: {{SnakType: "value"}}}}}
 	}
 	return statement
+}
+
+func stmtVal(t *testing.T, val any, rank string) entityStatement {
+	t.Helper()
+	return entityStatement{
+		Rank:       rank,
+		MainSnak:   entitySnak{SnakType: "value", DataValue: entityDataValue{Value: mustJSON(t, val)}},
+		Qualifiers: map[string][]entitySnak{},
+	}
+}
+
+func stmtID(t *testing.T, entityID, rank string) entityStatement {
+	t.Helper()
+	return stmtVal(t, entityIDValue{ID: entityID}, rank)
+}
+
+func stmtStr(t *testing.T, value, rank string) entityStatement {
+	t.Helper()
+	return stmtVal(t, value, rank)
+}
+
+func propSnak(t *testing.T, amount, unit string) entitySnak {
+	t.Helper()
+	return entitySnak{SnakType: "value", DataValue: entityDataValue{Value: mustJSON(t, entityQuantityValue{Amount: amount, Unit: unit})}}
 }
 
 func mustJSON(t *testing.T, value any) json.RawMessage {
@@ -360,187 +264,85 @@ func mustJSON(t *testing.T, value any) json.RawMessage {
 	return encoded
 }
 
-func bindingEntityID(binding map[string]any, key string) string {
-	return extractEntityID(bindingValue(binding, key))
+func bindingEntityID(b map[string]any, k string) string { return extractEntityID(bindingValue(b, k)) }
+func bindingValue(b map[string]any, k string) string {
+	v, _ := b[k].(map[string]string)
+	return v["value"]
 }
-
-func bindingValue(binding map[string]any, key string) string {
-	value, _ := binding[key].(map[string]string)
-	return value["value"]
+func wikidataURI(v string) map[string]string { return map[string]string{"type": "uri", "value": v} }
+func wikidataLiteral(v string) map[string]string {
+	return map[string]string{"type": "literal", "value": v}
 }
-
-func writeWikidataResponse(t *testing.T, w http.ResponseWriter, bindings []map[string]any) {
-	t.Helper()
-	require.NoError(t, json.NewEncoder(w).Encode(map[string]any{
-		"results": map[string]any{"bindings": bindings},
-	}))
-}
-
-func wikidataURI(value string) map[string]string {
-	return map[string]string{"type": "uri", "value": value}
-}
-
-func wikidataLiteral(value string) map[string]string {
-	return map[string]string{"type": "literal", "value": value}
+func discoveryResult(id string) map[string]any {
+	return map[string]any{"entity": wikidataURI("http://www.wikidata.org/entity/" + id)}
 }
 
 func companyResult(id, matchKind, website string) map[string]any {
-	result := map[string]any{
-		"entity":    wikidataURI("http://www.wikidata.org/entity/" + id),
-		"matchKind": wikidataLiteral(matchKind),
-	}
+	result := map[string]any{"entity": wikidataURI("http://www.wikidata.org/entity/" + id), "matchKind": wikidataLiteral(matchKind)}
 	if website != "" {
 		result["website"] = wikidataURI(website)
 	}
 	return result
 }
 
-func relationshipResult(
-	entityID string,
-	entityName string,
-	statementID string,
-	property string,
-	start string,
-	end string,
-	referenced bool,
-) map[string]any {
-	result := map[string]any{
-		"entity":      wikidataURI("http://www.wikidata.org/entity/" + entityID),
-		"entityLabel": wikidataLiteral(entityName),
-		"statement":   wikidataURI("http://www.wikidata.org/entity/statement/" + statementID),
-		"property":    wikidataLiteral(property),
-		"rank":        wikidataURI("http://wikiba.se/ontology#NormalRank"),
-	}
-	if start != "" {
-		result["start"] = wikidataLiteral(start)
-	}
-	if end != "" {
-		result["end"] = wikidataLiteral(end)
+func websiteResult(entityID, statementID, website string, referenced bool) map[string]any {
+	r := map[string]any{
+		"entity": wikidataURI("http://www.wikidata.org/entity/" + entityID), "property": wikidataLiteral(wdPropertyOfficialWebsite),
+		"value": wikidataURI(website), "statement": wikidataURI("http://www.wikidata.org/entity/statement/" + statementID),
 	}
 	if referenced {
-		result["reference"] = wikidataURI("http://www.wikidata.org/reference/R1")
+		r["reference"] = wikidataURI("http://www.wikidata.org/reference/R2")
 	}
-	return result
+	return r
 }
 
-func websiteResult(
-	entityID string,
-	statementID string,
-	website string,
-	referenced bool,
-) map[string]any {
-	result := map[string]any{
-		"entity":      wikidataURI("http://www.wikidata.org/entity/" + entityID),
-		"entityLabel": wikidataLiteral(testEntityName(entityID)),
-		"claimType":   wikidataLiteral(wikidataClaimWebsite),
-		"value":       wikidataURI(website),
-		"statement":   wikidataURI("http://www.wikidata.org/entity/statement/" + statementID),
-		"rank":        wikidataURI("http://wikiba.se/ontology#NormalRank"),
-	}
-	if referenced {
-		result["reference"] = wikidataURI("http://www.wikidata.org/reference/R2")
-	}
-	return result
+func subsidiaryResult(entityID, statementID, start, end string, referenced bool) map[string]any {
+	return entityRelationshipResult(entityID, statementID, wdPropertySubsidiary, "Q1", "Acme Holdings", start, end, referenced)
 }
 
-func subsidiaryResult(
-	entityID string,
-	statementID string,
-	start string,
-	end string,
-	referenced bool,
-) map[string]any {
-	return entityRelationshipResult(
-		entityID,
-		statementID,
-		wikidataClaimSubsidiary,
-		"Q1",
-		"Acme Holdings",
-		start,
-		end,
-		referenced,
-	)
+func parentResult(entityID, statementID, parentID, parentName, start, end string, referenced bool) map[string]any {
+	return entityRelationshipResult(entityID, statementID, wdPropertyParent, parentID, parentName, start, end, referenced)
 }
 
-func parentResult(
-	entityID string,
-	statementID string,
-	parentID string,
-	parentName string,
-	start string,
-	end string,
-	referenced bool,
-) map[string]any {
-	return entityRelationshipResult(
-		entityID,
-		statementID,
-		wikidataClaimParent,
-		parentID,
-		parentName,
-		start,
-		end,
-		referenced,
-	)
-}
-
-func ownerResult(
-	entityID string,
-	statementID string,
-	ownerID string,
-	ownerName string,
-	start string,
-	end string,
-	referenced bool,
-) map[string]any {
-	return entityRelationshipResult(
-		entityID,
-		statementID,
-		wikidataClaimOwner,
-		ownerID,
-		ownerName,
-		start,
-		end,
-		referenced,
-	)
+func ownerResult(entityID, statementID, ownerID, ownerName, start, end string, referenced bool) map[string]any {
+	return entityRelationshipResult(entityID, statementID, wdPropertyOwner, ownerID, ownerName, start, end, referenced)
 }
 
 func instanceOfResult(entityID, statementID, classID string) map[string]any {
-	return entityRelationshipResult(
-		entityID,
-		statementID,
-		wikidataClaimInstanceOf,
-		classID,
-		classID,
-		"",
-		"",
-		false,
-	)
+	return entityRelationshipResult(entityID, statementID, wdPropertyInstanceOf, classID, classID, "", "", false)
 }
 
-func discoveryResult(entityID string) map[string]any {
-	return map[string]any{
-		"entity": wikidataURI("http://www.wikidata.org/entity/" + entityID),
+func entityRelationshipResult(entityID, statementID, property, valueID, valueName, start, end string, referenced bool) map[string]any {
+	r := map[string]any{
+		"entity": wikidataURI("http://www.wikidata.org/entity/" + entityID), "property": wikidataLiteral(property),
+		"value": wikidataURI("http://www.wikidata.org/entity/" + valueID), "valueLabel": wikidataLiteral(valueName),
+		"statement": wikidataURI("http://www.wikidata.org/entity/statement/" + statementID),
 	}
-}
-
-func withRank(binding map[string]any, rank string) map[string]any {
-	binding["rank"] = wikidataLiteral(rank)
-	return binding
-}
-
-func withProportions(binding map[string]any, snaks ...entitySnak) map[string]any {
-	binding["proportions"] = snaks
-	return binding
-}
-
-func proportionValueSnak(t *testing.T, amount, unit string) entitySnak {
-	t.Helper()
-	return entitySnak{
-		SnakType: "value",
-		DataValue: entityDataValue{
-			Value: mustJSON(t, entityQuantityValue{Amount: amount, Unit: unit}),
-		},
+	if start != "" {
+		r["start"] = wikidataLiteral(start)
 	}
+	if end != "" {
+		r["end"] = wikidataLiteral(end)
+	}
+	if referenced {
+		r["reference"] = wikidataURI("http://www.wikidata.org/reference/R3")
+	}
+	return r
+}
+
+func testEntityName(entityID string) string {
+	if entityID == "Q3" {
+		return "Better Widgets"
+	}
+	return "Acme Widgets"
+}
+
+func testSite(domain string, referenced bool) []websiteClaim {
+	return []websiteClaim{{datedClaim: datedClaim{referenced: referenced}, url: "https://" + domain, domain: domain}}
+}
+
+func testEntity(id, name, domain string, rels ...relationshipClaim) entityEvidence {
+	return entityEvidence{id: id, name: name, relationships: rels, websites: testSite(domain, false)}
 }
 
 func findingDomains(findings []plugins.Finding) []string {
@@ -551,69 +353,10 @@ func findingDomains(findings []plugins.Finding) []string {
 	return domains
 }
 
-func ownedCandidateResponses(ownerClaim map[string]any, extraClaims ...map[string]any) wikidataTestResponses {
-	claims := []map[string]any{
-		websiteResult("Q2", "W1", "https://ownedprop.example", false),
-		ownerClaim,
-	}
-	claims = append(claims, extraClaims...)
-	return wikidataTestResponses{
-		companies: []map[string]any{
-			companyResult("Q1", wikidataMatchLabel, "https://acme.example"),
-		},
-		subsidiaryDiscovery: []map[string]any{},
-		parentDiscovery:     []map[string]any{},
-		ownerDiscovery:      []map[string]any{discoveryResult("Q2")},
-		claims:              claims,
-	}
-}
-
-func entityRelationshipResult(
-	entityID string,
-	statementID string,
-	claimType string,
-	valueID string,
-	valueName string,
-	start string,
-	end string,
-	referenced bool,
-) map[string]any {
-	result := map[string]any{
-		"entity":      wikidataURI("http://www.wikidata.org/entity/" + entityID),
-		"entityLabel": wikidataLiteral(testEntityName(entityID)),
-		"claimType":   wikidataLiteral(claimType),
-		"value":       wikidataURI("http://www.wikidata.org/entity/" + valueID),
-		"valueLabel":  wikidataLiteral(valueName),
-		"statement":   wikidataURI("http://www.wikidata.org/entity/statement/" + statementID),
-		"rank":        wikidataURI("http://wikiba.se/ontology#NormalRank"),
-	}
-	if start != "" {
-		result["start"] = wikidataLiteral(start)
-	}
-	if end != "" {
-		result["end"] = wikidataLiteral(end)
-	}
-	if referenced {
-		result["reference"] = wikidataURI("http://www.wikidata.org/reference/R3")
-	}
-	return result
-}
-
-func testEntityName(entityID string) string {
-	if entityID == "Q3" {
-		return "Better Widgets"
-	}
-	return "Acme Widgets"
-}
-
 func basicWikidataResponses() wikidataTestResponses {
 	return wikidataTestResponses{
-		companies: []map[string]any{
-			companyResult("Q1", wikidataMatchLabel, "https://acme.example"),
-		},
-		relationships: []map[string]any{
-			relationshipResult("Q2", "Acme Widgets", "S1", wdPropertySubsidiary, "", "", false),
-		},
+		companies:     []map[string]any{companyResult("Q1", wikidataMatchLabel, "https://acme.example")},
+		relationships: []map[string]any{discoveryResult("Q2")},
 		claims: []map[string]any{
 			websiteResult("Q2", "W1", "https://www.acmewidgets.com/about", false),
 			subsidiaryResult("Q2", "S1", "", "", false),
@@ -668,28 +411,25 @@ func TestWikidataPlugin_Run_ScoresReciprocalReferencedEvidence(t *testing.T) {
 	assert.Contains(t, justification, "source references for both")
 }
 
-func TestWikidataPlugin_Run_ScoresOtherCurrentParentAtZero(t *testing.T) {
-	responses := basicWikidataResponses()
-	responses.claims = append(responses.claims,
-		parentResult("Q2", "P2", "Q3", "Other Holdings", "", "", false),
-	)
-
+func assertSuppressedRun(t *testing.T, responses wikidataTestResponses) {
+	t.Helper()
 	plugin, recorder := newWikidataPluginWithRecorder(t, responses)
 	findings, err := plugin.Run(context.Background(), plugins.Input{OrgName: "Acme Holdings"})
 	require.NoError(t, err)
 	assert.Empty(t, findings)
-	assert.False(t, recorder.hasLabelsOnlyRequest(), "suppressed conflicting entities must not trigger extra props=labels requests")
+	assert.False(t, recorder.hasLabelsOnlyRequest())
 	assert.Equal(t, 6, recorder.requestCount())
+}
+
+func TestWikidataPlugin_Run_ScoresOtherCurrentParentAtZero(t *testing.T) {
+	responses := basicWikidataResponses()
+	responses.claims = append(responses.claims, parentResult("Q2", "P2", "Q3", "Other Holdings", "", "", false))
+	assertSuppressedRun(t, responses)
 
 	assessment := assessRelationship(entityEvidence{
-		id:   "Q2",
-		name: "Acme Widgets",
-		relationships: []relationshipClaim{
-			{datedClaim: datedClaim{statement: "S1", rank: "normal"}, property: wdPropertySubsidiary},
-		},
-		affiliations: []affiliationClaim{
-			{datedClaim: datedClaim{statement: "P2", rank: "normal"}, property: wdPropertyParent, entityID: "Q3", name: "Other Holdings"},
-		},
+		id: "Q2", name: "Acme Widgets",
+		relationships: []relationshipClaim{{property: wdPropertySubsidiary}},
+		affiliations:  []affiliationClaim{{property: wdPropertyParent, entityID: "Q3", name: "Other Holdings"}},
 	}, "Q1", wikidataTestNow, nil)
 	assert.Equal(t, wikidataOtherOwnerScore, assessment.score)
 	assert.Equal(t, "conflicting", assessment.status)
@@ -700,35 +440,14 @@ func TestWikidataPlugin_Run_ScoresOtherCurrentParentAtZero(t *testing.T) {
 
 func TestWikidataPlugin_Run_ScoresUnreconciledEndedRelationshipAtTen(t *testing.T) {
 	responses := basicWikidataResponses()
-	responses.claims = append(responses.claims,
-		parentResult(
-			"Q2", "P1", "Q1", "Acme Holdings",
-			"2010-01-01T00:00:00Z", "2020-01-01T00:00:00Z", true,
-		),
-	)
-
-	plugin, recorder := newWikidataPluginWithRecorder(t, responses)
-	findings, err := plugin.Run(context.Background(), plugins.Input{OrgName: "Acme Holdings"})
-	require.NoError(t, err)
-	assert.Empty(t, findings)
-	assert.False(t, recorder.hasLabelsOnlyRequest())
-	assert.Equal(t, 6, recorder.requestCount())
+	responses.claims = append(responses.claims, parentResult("Q2", "P1", "Q1", "Acme Holdings", "2010-01-01T00:00:00Z", "2020-01-01T00:00:00Z", true))
+	assertSuppressedRun(t, responses)
 
 	assessment := assessRelationship(entityEvidence{
-		id:   "Q2",
-		name: "Acme Widgets",
+		id: "Q2", name: "Acme Widgets",
 		relationships: []relationshipClaim{
-			{datedClaim: datedClaim{statement: "S1", rank: "normal"}, property: wdPropertySubsidiary},
-			{
-				datedClaim: datedClaim{
-					statement:  "P1",
-					rank:       "normal",
-					start:      time.Date(2010, time.January, 1, 0, 0, 0, 0, time.UTC),
-					end:        time.Date(2020, time.January, 1, 0, 0, 0, 0, time.UTC),
-					referenced: true,
-				},
-				property: wdPropertyParent,
-			},
+			{property: wdPropertySubsidiary},
+			{datedClaim: datedClaim{start: time.Date(2010, 1, 1, 0, 0, 0, 0, time.UTC), end: time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC), referenced: true}, property: wdPropertyParent},
 		},
 	}, "Q1", wikidataTestNow, nil)
 	assert.Equal(t, wikidataEndedScore, assessment.score)
@@ -740,21 +459,14 @@ func TestWikidataPlugin_Run_AllowsDatedReacquisition(t *testing.T) {
 	responses := basicWikidataResponses()
 	responses.claims = []map[string]any{
 		websiteResult("Q2", "W1", "https://acmewidgets.com", false),
-		parentResult(
-			"Q2", "S1", "Q1", "Acme Holdings",
-			"2010-01-01T00:00:00Z", "2020-01-01T00:00:00Z", true,
-		),
-		parentResult(
-			"Q2", "S2", "Q1", "Acme Holdings",
-			"2024-01-01T00:00:00Z", "", true,
-		),
+		parentResult("Q2", "S1", "Q1", "Acme Holdings", "2010-01-01T00:00:00Z", "2020-01-01T00:00:00Z", true),
+		parentResult("Q2", "S2", "Q1", "Acme Holdings", "2024-01-01T00:00:00Z", "", true),
 	}
 
 	plugin, _ := newWikidataPlugin(t, responses)
 	findings, err := plugin.Run(context.Background(), plugins.Input{OrgName: "Acme Holdings"})
 	require.NoError(t, err)
 	require.Len(t, findings, 1)
-
 	assert.Equal(t, wikidataBaseScore+wikidataReferenceScore, plugins.TotalConfidence(findings[0]))
 	assert.Equal(t, "open_ended", findings[0].Data["relationship_status"])
 	assert.NotContains(t, findings[0].Confidences[0].Justification, "also records this relationship as ended")
@@ -764,34 +476,16 @@ func TestWikidataPlugin_Run_ScoresHistoricalRelationshipsAtTen(t *testing.T) {
 	responses := basicWikidataResponses()
 	responses.claims = []map[string]any{
 		websiteResult("Q2", "W1", "https://acmewidgets.com", false),
-		parentResult(
-			"Q2", "S1", "Q1", "Acme Holdings",
-			"2010-01-01T00:00:00Z", "2020-01-01T00:00:00Z", true,
-		),
+		parentResult("Q2", "S1", "Q1", "Acme Holdings", "2010-01-01T00:00:00Z", "2020-01-01T00:00:00Z", true),
 	}
-
-	plugin, recorder := newWikidataPluginWithRecorder(t, responses)
-	findings, err := plugin.Run(context.Background(), plugins.Input{OrgName: "Acme Holdings"})
-	require.NoError(t, err)
-	assert.Empty(t, findings)
-	assert.False(t, recorder.hasLabelsOnlyRequest())
-	assert.Equal(t, 6, recorder.requestCount())
+	assertSuppressedRun(t, responses)
 
 	assessment := assessRelationship(entityEvidence{
-		id:   "Q2",
-		name: "Acme Widgets",
-		relationships: []relationshipClaim{
-			{
-				datedClaim: datedClaim{
-					statement:  "S1",
-					rank:       "normal",
-					start:      time.Date(2010, time.January, 1, 0, 0, 0, 0, time.UTC),
-					end:        time.Date(2020, time.January, 1, 0, 0, 0, 0, time.UTC),
-					referenced: true,
-				},
-				property: wdPropertyParent,
-			},
-		},
+		id: "Q2", name: "Acme Widgets",
+		relationships: []relationshipClaim{{
+			datedClaim: datedClaim{start: time.Date(2010, 1, 1, 0, 0, 0, 0, time.UTC), end: time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC), referenced: true},
+			property:   wdPropertyParent,
+		}},
 	}, "Q1", wikidataTestNow, nil)
 	assert.Equal(t, wikidataEndedScore, assessment.score)
 	assert.Equal(t, "ended", assessment.status)
@@ -802,10 +496,7 @@ func TestWikidataPlugin_Run_SuppressesFutureRelationships(t *testing.T) {
 	responses := basicWikidataResponses()
 	responses.claims = []map[string]any{
 		websiteResult("Q2", "W1", "https://acmewidgets.com", false),
-		parentResult(
-			"Q2", "S1", "Q1", "Acme Holdings",
-			"2027-01-01T00:00:00Z", "", true,
-		),
+		parentResult("Q2", "S1", "Q1", "Acme Holdings", "2027-01-01T00:00:00Z", "", true),
 	}
 
 	plugin, _ := newWikidataPlugin(t, responses)
@@ -826,9 +517,7 @@ func TestWikidataPlugin_Run_SuppressesEndedWebsites(t *testing.T) {
 
 func TestWikidataPlugin_Run_RejectsAmbiguousCompany(t *testing.T) {
 	responses := basicWikidataResponses()
-	responses.companies = append(responses.companies,
-		companyResult("Q9", wikidataMatchLabel, "https://other.example"),
-	)
+	responses.companies = append(responses.companies, companyResult("Q9", wikidataMatchLabel, "https://other.example"))
 
 	plugin, requestCount := newWikidataPlugin(t, responses)
 	findings, err := plugin.Run(context.Background(), plugins.Input{OrgName: "Acme Holdings"})
@@ -839,15 +528,10 @@ func TestWikidataPlugin_Run_RejectsAmbiguousCompany(t *testing.T) {
 
 func TestWikidataPlugin_Run_UsesKnownDomainToResolveAmbiguity(t *testing.T) {
 	responses := basicWikidataResponses()
-	responses.companies = append(responses.companies,
-		companyResult("Q9", wikidataMatchLabel, "https://other.example"),
-	)
+	responses.companies = append(responses.companies, companyResult("Q9", wikidataMatchLabel, "https://other.example"))
 
 	plugin, _ := newWikidataPlugin(t, responses)
-	findings, err := plugin.Run(context.Background(), plugins.Input{
-		OrgName: "Acme Holdings",
-		Domain:  "acme.example",
-	})
+	findings, err := plugin.Run(context.Background(), plugins.Input{OrgName: "Acme Holdings", Domain: "acme.example"})
 	require.NoError(t, err)
 	require.Len(t, findings, 1)
 	assert.Equal(t, "Q1", findings[0].Data["target_wikidata_id"])
@@ -872,10 +556,7 @@ func TestWikidataPlugin_Run_CachesCompleteResults(t *testing.T) {
 
 func TestWikidataPlugin_Run_DeduplicatesDomainUsingStrongestEvidence(t *testing.T) {
 	responses := basicWikidataResponses()
-	responses.relationships = append(responses.relationships,
-		relationshipResult("Q3", "Better Widgets", "S3", wdPropertySubsidiary, "", "", true),
-		relationshipResult("Q3", "Better Widgets", "S4", wdPropertyParent, "", "", true),
-	)
+	responses.relationships = append(responses.relationships, discoveryResult("Q3"))
 	responses.claims = append(responses.claims,
 		websiteResult("Q3", "W3", "https://acmewidgets.com", true),
 		subsidiaryResult("Q3", "S3", "", "", true),
@@ -886,1104 +567,15 @@ func TestWikidataPlugin_Run_DeduplicatesDomainUsingStrongestEvidence(t *testing.
 	findings, err := plugin.Run(context.Background(), plugins.Input{OrgName: "Acme Holdings"})
 	require.NoError(t, err)
 	require.Len(t, findings, 1)
-
 	assert.Equal(t, "Q3", findings[0].Data["wikidata_id"])
 	assert.Equal(t, wikidataMaxScore, plugins.TotalConfidence(findings[0]))
 }
 
-func TestCompanyNameVariants(t *testing.T) {
-	assert.Equal(t,
-		[]string{"ROCKWELL AUTOMATION Inc.", "ROCKWELL AUTOMATION", "Rockwell Automation"},
-		companyNameVariants("  ROCKWELL  AUTOMATION Inc.  "),
-	)
-	assert.Equal(t,
-		[]string{"COMPAGNIE FINANCIÈRE LAZARD FRÈRES", "Compagnie Financière Lazard Frères"},
-		companyNameVariants("COMPAGNIE FINANCIÈRE LAZARD FRÈRES"),
-	)
-}
-
-func TestSelectCompany(t *testing.T) {
-	documents := map[string]entityDocument{
-		"Q1": {
-			ID:      "Q1",
-			Aliases: map[string][]entityLabel{"en": {{Value: "Acme Holdings"}}},
-			Claims: map[string][]entityStatement{
-				wdPropertyOfficialWebsite: {{MainSnak: entitySnak{DataValue: entityDataValue{Value: json.RawMessage(`"https://acme.example"`)}}}},
-			},
-		},
-		"Q2": {
-			ID:     "Q2",
-			Labels: map[string]entityLabel{"en": {Value: "Acme Holdings"}},
-		},
-	}
-	variants := []string{"Acme Holdings"}
-
-	assert.Equal(t,
-		companyResolution{id: "Q1", matchKind: wikidataMatchAlias},
-		selectCompany(documents, variants, "acme.example"),
-	)
-	assert.Equal(t,
-		companyResolution{id: "Q2", matchKind: wikidataMatchLabel},
-		selectCompany(documents, variants, ""),
-	)
-}
-
-func TestDiscoveryQuery_RejectsInvalidEntityID(t *testing.T) {
-	assert.Empty(t, discoveryQuery("Q1 } UNION { ?entity ?p ?o", wdPropertyParent))
-	assert.Empty(t, discoveryQuery("Q1 } UNION { ?entity ?p ?o", wdPropertyOwner))
-	assert.Empty(t, discoveryQuery("Q0", wdPropertyOwner))
-	assert.Empty(t, discoveryQuery("P127", wdPropertyOwner))
-	assert.Empty(t, discoveryQuery("Q248", "P999"))
-	assert.NotEmpty(t, discoveryQuery("Q248", wdPropertySubsidiary))
-	assert.NotEmpty(t, discoveryQuery("Q248", wdPropertyParent))
-}
-
-func TestDiscoveryQuery_OwnerQuery(t *testing.T) {
-	query := discoveryQuery("Q138520595", wdPropertyOwner)
-	require.NotEmpty(t, query)
-
-	assert.Contains(t, query, "p:P127")
-	assert.Contains(t, query, "wikibase:BestRank")
-	assert.Contains(t, query, "ps:P127 wd:Q138520595")
-	assert.Contains(t, query, "wdt:P856 ?website")
-	assert.Contains(t, query, "FILTER(?entity != wd:Q138520595)")
-	assert.Contains(t, query, "FILTER NOT EXISTS")
-	assert.Contains(t, query, "pq:P582")
-	assert.Contains(t, query, "FILTER(?end < NOW())")
-	assert.Contains(t, query, "LIMIT 500")
-}
-
-func TestWikidataPlugin_DiscoverEntityIDs_StripsSelfLoops(t *testing.T) {
-	tests := []struct {
-		name      string
-		responses wikidataTestResponses
-		want      []string
-	}{
-		{
-			name: "strips target alongside other entities",
-			responses: wikidataTestResponses{
-				subsidiaryDiscovery: []map[string]any{discoveryResult("Q1")},
-				parentDiscovery:     []map[string]any{discoveryResult("Q1"), discoveryResult("Q2")},
-				ownerDiscovery:      []map[string]any{discoveryResult("Q1"), discoveryResult("Q3")},
-			},
-			want: []string{"Q2", "Q3"},
-		},
-		{
-			name: "returns empty when only self-loop returned",
-			responses: wikidataTestResponses{
-				subsidiaryDiscovery: []map[string]any{discoveryResult("Q1")},
-				parentDiscovery:     []map[string]any{discoveryResult("Q1")},
-				ownerDiscovery:      []map[string]any{discoveryResult("Q1")},
-			},
-			want: []string{},
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			plugin, _ := newWikidataPlugin(t, test.responses)
-			ids, err := plugin.discoverEntityIDs(context.Background(), "Q1")
-			require.NoError(t, err)
-			assert.Equal(t, test.want, ids)
-		})
-	}
-}
-
-func TestWikidataPlugin_DiscoverEntityIDs_PartialSPARQLFailure(t *testing.T) {
-	t.Run("1 of 3 queries failing preserves remaining results", func(t *testing.T) {
-		plugin, recorder := newWikidataPluginWithRecorder(t, wikidataTestResponses{
-			failSPARQL:      map[string]int{wdPropertySubsidiary: http.StatusBadRequest},
-			parentDiscovery: []map[string]any{discoveryResult("Q2")},
-			ownerDiscovery:  []map[string]any{discoveryResult("Q3")},
-		})
-
-		ids, err := plugin.discoverEntityIDs(context.Background(), "Q1")
-		require.NoError(t, err)
-		assert.Equal(t, []string{"Q2", "Q3"}, ids)
-		assert.Len(t, recorder.recordedSPARQLQueries(), 3)
-	})
-
-	t.Run("2 of 3 queries failing still emits P127 owned finding", func(t *testing.T) {
-		responses := ownedCandidateResponses(
-			ownerResult("Q2", "O1", "Q1", "Acme Holdings", "", "", true),
-		)
-		responses.failSPARQL = map[string]int{
-			wdPropertySubsidiary: http.StatusBadRequest,
-			wdPropertyParent:     http.StatusBadRequest,
-		}
-
-		plugin, recorder := newWikidataPluginWithRecorder(t, responses)
-		findings, err := plugin.Run(context.Background(), plugins.Input{OrgName: "Acme Holdings"})
-		require.NoError(t, err)
-		require.Len(t, findings, 1)
-		assert.Equal(t, "ownedprop.example", findings[0].Value)
-		assert.Equal(t, "owned", findings[0].Data["relationship_type"])
-		assert.Len(t, recorder.recordedSPARQLQueries(), 3)
-	})
-
-	t.Run("all 3 queries failing returns error from discoverEntityIDs and nil findings from Run", func(t *testing.T) {
-		responses := ownedCandidateResponses(
-			ownerResult("Q2", "O1", "Q1", "Acme Holdings", "", "", false),
-		)
-		responses.failSPARQL = map[string]int{
-			wdPropertySubsidiary: http.StatusBadRequest,
-			wdPropertyParent:     http.StatusBadRequest,
-			wdPropertyOwner:      http.StatusBadRequest,
-		}
-
-		plugin, _ := newWikidataPlugin(t, responses)
-		ids, err := plugin.discoverEntityIDs(context.Background(), "Q1")
-		assert.ErrorContains(t, err, "all relationship discovery queries failed")
-		assert.Nil(t, ids)
-
-		findings, runErr := plugin.Run(context.Background(), plugins.Input{OrgName: "Acme Holdings"})
-		assert.NoError(t, runErr)
-		assert.Nil(t, findings)
-	})
-}
-
-func TestBestRankStatements(t *testing.T) {
-	tests := []struct {
-		name       string
-		statements []entityStatement
-		wantIDs    []string
-	}{
-		{
-			name: "returns all normal when no preferred exists",
-			statements: []entityStatement{
-				{ID: "S1", Rank: "normal"},
-				{ID: "S2", Rank: ""},
-			},
-			wantIDs: []string{"S1", "S2"},
-		},
-		{
-			name: "preferred supersedes normal",
-			statements: []entityStatement{
-				{ID: "S1", Rank: "normal"},
-				{ID: "S2", Rank: "preferred"},
-				{ID: "S3", Rank: "http://wikiba.se/ontology#PreferredRank"},
-			},
-			wantIDs: []string{"S2", "S3"},
-		},
-		{
-			name: "excludes deprecated ranks in short and URI forms",
-			statements: []entityStatement{
-				{ID: "S1", Rank: "deprecated"},
-				{ID: "S2", Rank: "http://wikiba.se/ontology#DeprecatedRank"},
-				{ID: "S3", Rank: "normal"},
-			},
-			wantIDs: []string{"S3"},
-		},
-		{
-			name: "only deprecated returns empty",
-			statements: []entityStatement{
-				{ID: "S1", Rank: "deprecated"},
-			},
-			wantIDs: []string{},
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			got := bestRankStatements(test.statements)
-			gotIDs := make([]string, 0, len(got))
-			for _, stmt := range got {
-				gotIDs = append(gotIDs, stmt.ID)
-			}
-			assert.Equal(t, test.wantIDs, gotIDs)
-		})
-	}
-}
-
-func TestWikidataPlugin_Run_PreferredRankSupersedesNormalAffiliations(t *testing.T) {
-	tests := []struct {
-		name        string
-		claims      []map[string]any
-		wantDomains []string
-		wantType    string
-	}{
-		{
-			name: "preferred P749 supersedes stale normal competing parent (ZeniMax scenario)",
-			claims: []map[string]any{
-				websiteResult("Q2", "W1", "https://www.zenimax.com", false),
-				withRank(parentResult("Q2", "P1", "Q1", "Acme Holdings", "", "", false), "preferred"),
-				parentResult("Q2", "P2", "Q99", "Providence Equity Partners", "", "", false),
-			},
-			wantDomains: []string{"zenimax.com"},
-			wantType:    "subsidiary",
-		},
-		{
-			name: "preferred P127 supersedes stale normal competing owner (FXX scenario)",
-			claims: []map[string]any{
-				websiteResult("Q2", "W1", "https://www.ownedbrand.example", false),
-				withRank(ownerResult("Q2", "O1", "Q1", "Acme Holdings", "", "", false), "preferred"),
-				ownerResult("Q2", "O2", "Q99", "Former Owner", "", "", false),
-			},
-			wantDomains: []string{"ownedbrand.example"},
-			wantType:    "owned",
-		},
-		{
-			name: "preferred P127 with 15 percent supersedes stale normal 100 percent (Seiyu Holdings scenario)",
-			claims: []map[string]any{
-				websiteResult("Q2", "W1", "https://www.seiyu.example", false),
-				withProportions(
-					withRank(ownerResult("Q2", "O1", "Q1", "Acme Holdings", "", "", false), "preferred"),
-					proportionValueSnak(t, "+0.15", wdUnitRatio),
-				),
-				withProportions(
-					ownerResult("Q2", "O2", "Q1", "Acme Holdings", "", "", false),
-					proportionValueSnak(t, "+1", wdUnitRatio),
-				),
-			},
-			wantDomains: []string{},
-		},
-		{
-			name: "preferred P127 with 100 percent supersedes stale normal 15 percent",
-			claims: []map[string]any{
-				websiteResult("Q2", "W1", "https://www.majority.example", false),
-				withProportions(
-					withRank(ownerResult("Q2", "O1", "Q1", "Acme Holdings", "", "", false), "preferred"),
-					proportionValueSnak(t, "+1", wdUnitRatio),
-				),
-				withProportions(
-					ownerResult("Q2", "O2", "Q1", "Acme Holdings", "", "", false),
-					proportionValueSnak(t, "+0.15", wdUnitRatio),
-				),
-			},
-			wantDomains: []string{"majority.example"},
-			wantType:    "owned",
-		},
-		{
-			name: "preferred competing P127 owner suppresses normal target P127",
-			claims: []map[string]any{
-				websiteResult("Q2", "W1", "https://www.divested.example", false),
-				ownerResult("Q2", "O1", "Q1", "Acme Holdings", "", "", false),
-				withRank(ownerResult("Q2", "O2", "Q99", "New Owner", "", "", false), "preferred"),
-			},
-			wantDomains: []string{},
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			plugin, _ := newWikidataPlugin(t, wikidataTestResponses{
-				companies:           []map[string]any{companyResult("Q1", wikidataMatchLabel, "https://acme.example")},
-				subsidiaryDiscovery: []map[string]any{},
-				parentDiscovery:     []map[string]any{discoveryResult("Q2")},
-				ownerDiscovery:      []map[string]any{discoveryResult("Q2")},
-				claims:              test.claims,
-			})
-
-			findings, err := plugin.Run(context.Background(), plugins.Input{OrgName: "Acme Holdings"})
-			require.NoError(t, err)
-			assert.Equal(t, test.wantDomains, findingDomains(findings))
-			if len(test.wantDomains) > 0 {
-				assert.Equal(t, test.wantType, findings[0].Data["relationship_type"])
-			}
-		})
-	}
-}
-
-func TestWikidataPlugin_Run_PreservesNormalWebsitesAndSubsidiariesWithPreferredRank(t *testing.T) {
-	t.Run("P856 preserves preferred and normal regional websites while excluding deprecated", func(t *testing.T) {
-		responses := basicWikidataResponses()
-		responses.entityLabels = map[string]string{"Q2": "Sam's Club"}
-		responses.claims = []map[string]any{
-			subsidiaryResult("Q2", "S1", "", "", false),
-			withRank(websiteResult("Q2", "W1", "https://www.samsclub.com", false), "preferred"),
-			websiteResult("Q2", "W2", "https://www.sams.com.mx", false),
-			websiteResult("Q2", "W3", "https://photo.samsclub.com", false),
-			withRank(websiteResult("Q2", "W4", "https://deprecated.samsclub.example", false), "deprecated"),
-		}
-
-		plugin, _ := newWikidataPlugin(t, responses)
-		findings, err := plugin.Run(context.Background(), plugins.Input{OrgName: "Acme Holdings"})
-		require.NoError(t, err)
-		assert.Equal(t, []string{"photo.samsclub.com", "sams.com.mx", "samsclub.com"}, findingDomains(findings))
-	})
-
-	t.Run("P355 preserves preferred and normal subsidiaries while excluding deprecated", func(t *testing.T) {
-		plugin, _ := newWikidataPlugin(t, wikidataTestResponses{
-			companies: []map[string]any{companyResult("Q1", wikidataMatchLabel, "https://acme.example")},
-			subsidiaryDiscovery: []map[string]any{
-				discoveryResult("Q2"),
-				discoveryResult("Q3"),
-				discoveryResult("Q4"),
-			},
-			parentDiscovery: []map[string]any{},
-			ownerDiscovery:  []map[string]any{},
-			entityLabels: map[string]string{
-				"Q2": "Alpha Sub",
-				"Q3": "Beta Sub",
-				"Q4": "Deprecated Sub",
-			},
-			claims: []map[string]any{
-				withRank(subsidiaryResult("Q2", "S1", "", "", false), "preferred"),
-				websiteResult("Q2", "W1", "https://alpha.example", false),
-				subsidiaryResult("Q3", "S2", "", "", false),
-				websiteResult("Q3", "W2", "https://beta.example", false),
-				withRank(subsidiaryResult("Q4", "S3", "", "", false), "deprecated"),
-				websiteResult("Q4", "W3", "https://deprecated.example", false),
-			},
-		})
-
-		findings, err := plugin.Run(context.Background(), plugins.Input{OrgName: "Acme Holdings"})
-		require.NoError(t, err)
-		assert.Equal(t, []string{"alpha.example", "beta.example"}, findingDomains(findings))
-	})
-}
-
-func TestWikidataPlugin_Run_DirectChildReconciliation(t *testing.T) {
-	tests := []struct {
-		name        string
-		responses   wikidataTestResponses
-		wantDomains []string
-		wantTypes   map[string]string
-	}{
-		{
-			name: "emits grandchild with P127 to target and P749 to verified direct subsidiary (Fox Corp / Disney scenario)",
-			responses: wikidataTestResponses{
-				companies:           []map[string]any{companyResult("Q1", wikidataMatchLabel, "https://foxcorp.example")},
-				subsidiaryDiscovery: []map[string]any{},
-				parentDiscovery:     []map[string]any{discoveryResult("Q2")},
-				ownerDiscovery:      []map[string]any{discoveryResult("Q3")},
-				entityLabels: map[string]string{
-					"Q1": "Acme Holdings",
-					"Q2": "Fox Broadcasting",
-					"Q3": "Fox News",
-				},
-				claims: []map[string]any{
-					parentResult("Q2", "P1", "Q1", "Acme Holdings", "", "", false),
-					websiteResult("Q2", "W1", "https://fox.example", false),
-					ownerResult("Q3", "O1", "Q1", "Acme Holdings", "", "", false),
-					parentResult("Q3", "P2", "Q2", "Fox Broadcasting", "", "", false),
-					websiteResult("Q3", "W2", "https://www.foxnews.example", false),
-				},
-			},
-			wantDomains: []string{"fox.example", "foxnews.example"},
-			wantTypes: map[string]string{
-				"fox.example":     "subsidiary",
-				"foxnews.example": "owned",
-			},
-		},
-		{
-			name: "emits direct subsidiary with competing P127 pointing to verified direct subsidiary (Walmart Chile / Lider scenario)",
-			responses: wikidataTestResponses{
-				companies:           []map[string]any{companyResult("Q1", wikidataMatchLabel, "https://walmart.example")},
-				subsidiaryDiscovery: []map[string]any{discoveryResult("Q2"), discoveryResult("Q3")},
-				parentDiscovery:     []map[string]any{},
-				ownerDiscovery:      []map[string]any{},
-				entityLabels: map[string]string{
-					"Q2": "Walmart Chile",
-					"Q3": "Lider",
-				},
-				claims: []map[string]any{
-					subsidiaryResult("Q2", "S1", "", "", false),
-					websiteResult("Q2", "W1", "https://walmartchile.example", false),
-					subsidiaryResult("Q3", "S2", "", "", false),
-					ownerResult("Q3", "O1", "Q2", "Walmart Chile", "", "", false),
-					websiteResult("Q3", "W2", "https://lider.example", false),
-				},
-			},
-			wantDomains: []string{"lider.example", "walmartchile.example"},
-			wantTypes: map[string]string{
-				"walmartchile.example": "subsidiary",
-				"lider.example":        "subsidiary",
-			},
-		},
-		{
-			name: "suppresses grandchild when intermediate parent is a conflicting joint venture (ESPN LLC scenario)",
-			responses: wikidataTestResponses{
-				companies:           []map[string]any{companyResult("Q1", wikidataMatchLabel, "https://disney.example")},
-				subsidiaryDiscovery: []map[string]any{discoveryResult("Q2")},
-				parentDiscovery:     []map[string]any{},
-				ownerDiscovery:      []map[string]any{discoveryResult("Q3")},
-				entityLabels: map[string]string{
-					"Q2": "ESPN, LLC",
-					"Q3": "ESPN+",
-				},
-				claims: []map[string]any{
-					subsidiaryResult("Q2", "S1", "", "", false),
-					parentResult("Q2", "P1", "Q99", "Hearst", "", "", false),
-					websiteResult("Q2", "W1", "https://espn.example", false),
-					ownerResult("Q3", "O1", "Q1", "Acme Holdings", "", "", false),
-					parentResult("Q3", "P2", "Q2", "ESPN, LLC", "", "", false),
-					websiteResult("Q3", "W2", "https://espnplus.example", false),
-				},
-			},
-			wantDomains: []string{},
-		},
-		{
-			name: "enforces strict 1-level boundary by suppressing 2nd-level great-grandchild",
-			responses: wikidataTestResponses{
-				companies:           []map[string]any{companyResult("Q1", wikidataMatchLabel, "https://acme.example")},
-				subsidiaryDiscovery: []map[string]any{discoveryResult("Q2"), discoveryResult("Q3")},
-				parentDiscovery:     []map[string]any{},
-				ownerDiscovery:      []map[string]any{discoveryResult("Q4")},
-				entityLabels: map[string]string{
-					"Q2": "Direct Child",
-					"Q3": "First Grandchild",
-					"Q4": "Second Level Great-Grandchild",
-				},
-				claims: []map[string]any{
-					subsidiaryResult("Q2", "S1", "", "", false),
-					websiteResult("Q2", "W1", "https://child.example", false),
-					subsidiaryResult("Q3", "S2", "", "", false),
-					parentResult("Q3", "P2", "Q2", "Direct Child", "", "", false),
-					websiteResult("Q3", "W2", "https://grandchild.example", false),
-					ownerResult("Q4", "O1", "Q1", "Acme Holdings", "", "", false),
-					parentResult("Q4", "P3", "Q3", "First Grandchild", "", "", false),
-					websiteResult("Q4", "W3", "https://greatgrandchild.example", false),
-				},
-			},
-			wantDomains: []string{"child.example", "grandchild.example"},
-		},
-		{
-			name: "does not treat P127-only entity as a verified direct subsidiary",
-			responses: wikidataTestResponses{
-				companies:           []map[string]any{companyResult("Q1", wikidataMatchLabel, "https://acme.example")},
-				subsidiaryDiscovery: []map[string]any{},
-				parentDiscovery:     []map[string]any{},
-				ownerDiscovery:      []map[string]any{discoveryResult("Q2"), discoveryResult("Q3")},
-				entityLabels: map[string]string{
-					"Q2": "Owned Brand",
-					"Q3": "Sub-Brand",
-				},
-				claims: []map[string]any{
-					ownerResult("Q2", "O1", "Q1", "Acme Holdings", "", "", false),
-					websiteResult("Q2", "W1", "https://ownedbrand.example", false),
-					ownerResult("Q3", "O2", "Q1", "Acme Holdings", "", "", false),
-					parentResult("Q3", "P1", "Q2", "Owned Brand", "", "", false),
-					websiteResult("Q3", "W2", "https://subbrand.example", false),
-				},
-			},
-			wantDomains: []string{"ownedbrand.example"},
-			wantTypes:   map[string]string{"ownedbrand.example": "owned"},
-		},
-		{
-			name: "suppresses grandchild when intermediate subsidiary has unreconciled ended P127",
-			responses: wikidataTestResponses{
-				companies:           []map[string]any{companyResult("Q1", wikidataMatchLabel, "https://acme.example")},
-				subsidiaryDiscovery: []map[string]any{discoveryResult("Q2")},
-				parentDiscovery:     []map[string]any{},
-				ownerDiscovery:      []map[string]any{discoveryResult("Q3")},
-				entityLabels: map[string]string{
-					"Q2": "Conflicting Intermediate Sub",
-					"Q3": "Grandchild Property",
-				},
-				claims: []map[string]any{
-					subsidiaryResult("Q2", "S1", "", "", false),
-					ownerResult("Q2", "O1", "Q1", "Acme Holdings", "2010-01-01T00:00:00Z", "2020-01-01T00:00:00Z", false),
-					websiteResult("Q2", "W1", "https://conflicting-sub.example", false),
-					ownerResult("Q3", "O2", "Q1", "Acme Holdings", "", "", false),
-					parentResult("Q3", "P1", "Q2", "Conflicting Intermediate Sub", "", "", false),
-					websiteResult("Q3", "W2", "https://grandchild-prop.example", false),
-				},
-			},
-			wantDomains: []string{},
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			plugin, _ := newWikidataPlugin(t, test.responses)
-			findings, err := plugin.Run(context.Background(), plugins.Input{OrgName: "Acme Holdings"})
-			require.NoError(t, err)
-			assert.Equal(t, test.wantDomains, findingDomains(findings))
-			for _, finding := range findings {
-				if wantType, ok := test.wantTypes[finding.Value]; ok {
-					assert.Equal(t, wantType, finding.Data["relationship_type"])
-				}
-			}
-		})
-	}
-}
-
-func TestWikidataPlugin_Run_SkipsExtraLabelFetchesForConflictingExternalOwners(t *testing.T) {
-	responses := ownedCandidateResponses(
-		ownerResult("Q2", "O1", "Q1", "Acme Holdings", "", "", true),
-		ownerResult("Q2", "O2", "Q888", "External Co-Owner", "", "", true),
-		parentResult("Q2", "P1", "Q999", "External Parent", "", "", true),
-	)
-
-	plugin, recorder := newWikidataPluginWithRecorder(t, responses)
-	findings, err := plugin.Run(context.Background(), plugins.Input{OrgName: "Acme Holdings"})
-	require.NoError(t, err)
-	assert.Empty(t, findings)
-	assert.False(t, recorder.hasLabelsOnlyRequest())
-	assert.Equal(t, []string{"labels|aliases|claims", "labels|claims"}, recorder.recordedEntityProps())
-	assert.Equal(t, 6, recorder.requestCount())
-}
-
-func TestStatementQualifierProportion(t *testing.T) {
-	statementWith := func(snaks ...entitySnak) entityStatement {
-		return entityStatement{
-			Qualifiers: map[string][]entitySnak{wdPropertyProportion: snaks},
-		}
-	}
-
-	tests := []struct {
-		name      string
-		statement entityStatement
-		want      proportionClaim
-	}{
-		{
-			name:      "absent qualifier",
-			statement: entityStatement{},
-			want:      proportionClaim{},
-		},
-		{
-			name:      "ratio 0.49",
-			statement: statementWith(proportionValueSnak(t, "+0.49", wdUnitRatio)),
-			want:      proportionClaim{present: true, valid: true, ratio: 0.49},
-		},
-		{
-			name:      "ratio 0.50",
-			statement: statementWith(proportionValueSnak(t, "+0.50", wdUnitRatio)),
-			want:      proportionClaim{present: true, valid: true, ratio: 0.50},
-		},
-		{
-			name:      "ratio 1 without plus sign",
-			statement: statementWith(proportionValueSnak(t, "1", wdUnitRatio)),
-			want:      proportionClaim{present: true, valid: true, ratio: 1.0},
-		},
-		{
-			name:      "scale-corrupted ratio 5.6 (Carrefour Brazil anomaly)",
-			statement: statementWith(proportionValueSnak(t, "+5.6", wdUnitRatio)),
-			want:      proportionClaim{present: true},
-		},
-		{
-			name:      "scale-corrupted ratio 12.54 (Ruangguru anomaly)",
-			statement: statementWith(proportionValueSnak(t, "+12.54", wdUnitRatio)),
-			want:      proportionClaim{present: true},
-		},
-		{
-			name:      "percent 49.9",
-			statement: statementWith(proportionValueSnak(t, "+49.9", wdUnitPercent)),
-			want:      proportionClaim{present: true, valid: true, ratio: 0.499},
-		},
-		{
-			name:      "percent 50",
-			statement: statementWith(proportionValueSnak(t, "+50", wdUnitPercent)),
-			want:      proportionClaim{present: true, valid: true, ratio: 0.50},
-		},
-		{
-			name:      "percent 100",
-			statement: statementWith(proportionValueSnak(t, "+100", wdUnitPercent)),
-			want:      proportionClaim{present: true, valid: true, ratio: 1.0},
-		},
-		{
-			name:      "percent 101 out of range",
-			statement: statementWith(proportionValueSnak(t, "+101", wdUnitPercent)),
-			want:      proportionClaim{present: true},
-		},
-		{
-			name:      "zero amount",
-			statement: statementWith(proportionValueSnak(t, "0", wdUnitRatio)),
-			want:      proportionClaim{present: true},
-		},
-		{
-			name:      "negative amount",
-			statement: statementWith(proportionValueSnak(t, "-0.5", wdUnitRatio)),
-			want:      proportionClaim{present: true},
-		},
-		{
-			name:      "double plus sign malformed amount",
-			statement: statementWith(proportionValueSnak(t, "++0.50", wdUnitRatio)),
-			want:      proportionClaim{present: true},
-		},
-		{
-			name:      "NaN amount",
-			statement: statementWith(proportionValueSnak(t, "NaN", wdUnitRatio)),
-			want:      proportionClaim{present: true},
-		},
-		{
-			name:      "Inf amount",
-			statement: statementWith(proportionValueSnak(t, "+Inf", wdUnitRatio)),
-			want:      proportionClaim{present: true},
-		},
-		{
-			name:      "somevalue snaktype (DFKI anomaly)",
-			statement: statementWith(entitySnak{SnakType: "somevalue"}),
-			want:      proportionClaim{present: true},
-		},
-		{
-			name:      "novalue snaktype",
-			statement: statementWith(entitySnak{SnakType: "novalue"}),
-			want:      proportionClaim{present: true},
-		},
-		{
-			name:      "unknown unit URI",
-			statement: statementWith(proportionValueSnak(t, "+0.75", "http://www.wikidata.org/entity/Q999")),
-			want:      proportionClaim{present: true},
-		},
-		{
-			name: "multiple qualifiers fail closed",
-			statement: statementWith(
-				proportionValueSnak(t, "+0.80", wdUnitRatio),
-				proportionValueSnak(t, "+0.90", wdUnitRatio),
-			),
-			want: proportionClaim{present: true},
-		},
-		{
-			name:      "malformed JSON datavalue fails closed",
-			statement: statementWith(entitySnak{SnakType: "value", DataValue: entityDataValue{Value: json.RawMessage(`"not-an-object"`)}}),
-			want:      proportionClaim{present: true},
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			got := statementQualifierProportion(test.statement)
-			assert.Equal(t, test.want.present, got.present)
-			assert.Equal(t, test.want.valid, got.valid)
-			assert.InDelta(t, test.want.ratio, got.ratio, 1e-9)
-		})
-	}
-}
-
-func TestWikidataPlugin_Run_OwnershipProportionFiltering(t *testing.T) {
-	tests := []struct {
-		name        string
-		ownerClaim  map[string]any
-		extraClaims []map[string]any
-		wantEmitted bool
-	}{
-		{
-			name:        "absent P1107 is allowed",
-			ownerClaim:  ownerResult("Q2", "O1", "Q1", "Acme Holdings", "", "", false),
-			wantEmitted: true,
-		},
-		{
-			name: "ratio 0.49 is suppressed",
-			ownerClaim: withProportions(
-				ownerResult("Q2", "O1", "Q1", "Acme Holdings", "", "", false),
-				proportionValueSnak(t, "+0.49", wdUnitRatio),
-			),
-			wantEmitted: false,
-		},
-		{
-			name: "ratio 0.50 is allowed",
-			ownerClaim: withProportions(
-				ownerResult("Q2", "O1", "Q1", "Acme Holdings", "", "", false),
-				proportionValueSnak(t, "+0.50", wdUnitRatio),
-			),
-			wantEmitted: true,
-		},
-		{
-			name: "scale-corrupted ratio +5.6 is suppressed",
-			ownerClaim: withProportions(
-				ownerResult("Q2", "O1", "Q1", "Acme Holdings", "", "", false),
-				proportionValueSnak(t, "+5.6", wdUnitRatio),
-			),
-			wantEmitted: false,
-		},
-		{
-			name: "percent +49.9 is suppressed",
-			ownerClaim: withProportions(
-				ownerResult("Q2", "O1", "Q1", "Acme Holdings", "", "", false),
-				proportionValueSnak(t, "+49.9", wdUnitPercent),
-			),
-			wantEmitted: false,
-		},
-		{
-			name: "percent +50 is allowed",
-			ownerClaim: withProportions(
-				ownerResult("Q2", "O1", "Q1", "Acme Holdings", "", "", false),
-				proportionValueSnak(t, "+50", wdUnitPercent),
-			),
-			wantEmitted: true,
-		},
-		{
-			name: "somevalue snaktype is suppressed",
-			ownerClaim: withProportions(
-				ownerResult("Q2", "O1", "Q1", "Acme Holdings", "", "", false),
-				entitySnak{SnakType: "somevalue"},
-			),
-			wantEmitted: false,
-		},
-		{
-			name:       "multiple usable P127 statements where one is minority are suppressed",
-			ownerClaim: withProportions(ownerResult("Q2", "O1", "Q1", "Acme Holdings", "", "", false), proportionValueSnak(t, "+1", wdUnitRatio)),
-			extraClaims: []map[string]any{
-				withProportions(ownerResult("Q2", "O2", "Q1", "Acme Holdings", "", "", false), proportionValueSnak(t, "+0.40", wdUnitRatio)),
-			},
-			wantEmitted: false,
-		},
-		{
-			name: "minority P127 does not suppress entity that also has P355 subsidiary claim",
-			ownerClaim: withProportions(
-				ownerResult("Q2", "O1", "Q1", "Acme Holdings", "", "", false),
-				proportionValueSnak(t, "+0.25", wdUnitRatio),
-			),
-			extraClaims: []map[string]any{
-				subsidiaryResult("Q2", "S1", "", "", false),
-			},
-			wantEmitted: true,
-		},
-		{
-			name: "ended minority P127 does not suppress reacquired majority P127",
-			ownerClaim: withProportions(
-				ownerResult("Q2", "O1", "Q1", "Acme Holdings", "2024-01-01T00:00:00Z", "", false),
-				proportionValueSnak(t, "+1", wdUnitRatio),
-			),
-			extraClaims: []map[string]any{
-				withProportions(
-					ownerResult("Q2", "O2", "Q1", "Acme Holdings", "2010-01-01T00:00:00Z", "2020-01-01T00:00:00Z", false),
-					proportionValueSnak(t, "+0.20", wdUnitRatio),
-				),
-			},
-			wantEmitted: true,
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			plugin, _ := newWikidataPlugin(t, ownedCandidateResponses(test.ownerClaim, test.extraClaims...))
-			findings, err := plugin.Run(context.Background(), plugins.Input{OrgName: "Acme Holdings"})
-			require.NoError(t, err)
-			if test.wantEmitted {
-				require.Len(t, findings, 1)
-				assert.Equal(t, "ownedprop.example", findings[0].Value)
-			} else {
-				assert.Empty(t, findings)
-			}
-		})
-	}
-}
-
-func TestWikidataPlugin_Run_SuppressesNonCurrentOwnedRelationships(t *testing.T) {
-	tests := []struct {
-		name        string
-		ownerClaim  map[string]any
-		wantEmitted bool
-		wantStatus  string
-	}{
-		{
-			name:        "suppresses ended P127-only relationship",
-			ownerClaim:  ownerResult("Q2", "O1", "Q1", "Acme Holdings", "2010-01-01T00:00:00Z", "2020-01-01T00:00:00Z", true),
-			wantEmitted: false,
-		},
-		{
-			name:        "suppresses future P127-only relationship",
-			ownerClaim:  ownerResult("Q2", "O1", "Q1", "Acme Holdings", "2027-01-01T00:00:00Z", "", true),
-			wantEmitted: false,
-		},
-		{
-			name:        "suppresses deprecated P127-only relationship",
-			ownerClaim:  withRank(ownerResult("Q2", "O1", "Q1", "Acme Holdings", "", "", true), "deprecated"),
-			wantEmitted: false,
-		},
-		{
-			name:        "emits active P127-only relationship with future end date",
-			ownerClaim:  ownerResult("Q2", "O1", "Q1", "Acme Holdings", "2020-01-01T00:00:00Z", "2027-01-01T00:00:00Z", false),
-			wantEmitted: true,
-			wantStatus:  "active",
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			plugin, _ := newWikidataPlugin(t, ownedCandidateResponses(test.ownerClaim))
-			findings, err := plugin.Run(context.Background(), plugins.Input{OrgName: "Acme Holdings"})
-			require.NoError(t, err)
-			if !test.wantEmitted {
-				assert.Empty(t, findings)
-				return
-			}
-			require.Len(t, findings, 1)
-			assert.Equal(t, "ownedprop.example", findings[0].Value)
-			assert.Equal(t, "owned", findings[0].Data["relationship_type"])
-			assert.Equal(t, test.wantStatus, findings[0].Data["relationship_status"])
-			assert.Equal(t, wikidataOwnedBaseScore, plugins.TotalConfidence(findings[0]))
-			assert.Contains(t, findings[0].Confidences[0].Justification, "dates the relationship through January 2027")
-		})
-	}
-}
-
-func TestWikidataPlugin_Run_BatchesEntityFetchesAt25(t *testing.T) {
-	const candidateCount = 26
-
-	ownerDiscovery := make([]map[string]any, 0, candidateCount)
-	claims := make([]map[string]any, 0, candidateCount*2)
-	entityLabels := make(map[string]string, candidateCount)
-	candidateIDs := make([]string, 0, candidateCount)
-
-	for i := range candidateCount {
-		entityID := fmt.Sprintf("Q%d", 100+i)
-		candidateIDs = append(candidateIDs, entityID)
-		entityLabels[entityID] = fmt.Sprintf("Owned Property %02d", i)
-		ownerDiscovery = append(ownerDiscovery, discoveryResult(entityID))
-		claims = append(claims,
-			ownerResult(entityID, fmt.Sprintf("O%d", i), "Q1", "Acme Holdings", "", "", false),
-			websiteResult(entityID, fmt.Sprintf("W%d", i), fmt.Sprintf("https://prop%02d.example", i), false),
-		)
-	}
-
-	t.Run("Run batches target plus 26 candidates into 25 and 2", func(t *testing.T) {
-		plugin, recorder := newWikidataPluginWithRecorder(t, wikidataTestResponses{
-			companies:           []map[string]any{companyResult("Q1", wikidataMatchLabel, "https://acme.example")},
-			subsidiaryDiscovery: []map[string]any{},
-			parentDiscovery:     []map[string]any{},
-			ownerDiscovery:      ownerDiscovery,
-			entityLabels:        entityLabels,
-			claims:              claims,
-		})
-
-		findings, err := plugin.Run(context.Background(), plugins.Input{OrgName: "Acme Holdings"})
-		require.NoError(t, err)
-		assert.Len(t, findings, candidateCount)
-
-		evidenceBatches := recorder.batchesForProps("labels|claims")
-		require.Len(t, evidenceBatches, 2)
-		assert.Len(t, evidenceBatches[0], wikidataBatchSize)
-		assert.Len(t, evidenceBatches[1], 2)
-	})
-
-	t.Run("fetchEntities splits 26 entity IDs into 25 and 1", func(t *testing.T) {
-		plugin, recorder := newWikidataPluginWithRecorder(t, wikidataTestResponses{
-			entityLabels: entityLabels,
-			claims:       claims,
-		})
-
-		documents, err := plugin.fetchEntities(context.Background(), candidateIDs, "labels|claims")
-		require.NoError(t, err)
-		assert.Len(t, documents, candidateCount)
-
-		batches := recorder.batchesForProps("labels|claims")
-		require.Len(t, batches, 2)
-		assert.Len(t, batches[0], wikidataBatchSize)
-		assert.Len(t, batches[1], 1)
-	})
-}
-
-func TestWikidataPlugin_Run_InstanceTypeFiltering(t *testing.T) {
-	tests := []struct {
-		name        string
-		extraClaims []map[string]any
-		wantEmitted bool
-	}{
-		{name: "suppresses top-level domain Q14296", extraClaims: []map[string]any{instanceOfResult("Q2", "I1", "Q14296")}, wantEmitted: false},
-		{name: "suppresses generic TLD Q29469", extraClaims: []map[string]any{instanceOfResult("Q2", "I1", "Q29469")}, wantEmitted: false},
-		{name: "suppresses patent Q253623", extraClaims: []map[string]any{instanceOfResult("Q2", "I1", "Q253623")}, wantEmitted: false},
-		{name: "suppresses US patent Q43305660", extraClaims: []map[string]any{instanceOfResult("Q2", "I1", "Q43305660")}, wantEmitted: false},
-		{name: "suppresses shopping center Q11315", extraClaims: []map[string]any{instanceOfResult("Q2", "I1", "Q11315")}, wantEmitted: false},
-		{name: "suppresses destroyed building Q19860854", extraClaims: []map[string]any{instanceOfResult("Q2", "I1", "Q19860854")}, wantEmitted: false},
-		{name: "suppresses building Q41176", extraClaims: []map[string]any{instanceOfResult("Q2", "I1", "Q41176")}, wantEmitted: false},
-		{name: "suppresses office building Q1021645", extraClaims: []map[string]any{instanceOfResult("Q2", "I1", "Q1021645")}, wantEmitted: false},
-		{name: "suppresses building complex Q1497364", extraClaims: []map[string]any{instanceOfResult("Q2", "I1", "Q1497364")}, wantEmitted: false},
-		{name: "suppresses multi-story urban building Q11755959", extraClaims: []map[string]any{instanceOfResult("Q2", "I1", "Q11755959")}, wantEmitted: false},
-		{name: "allows genealogy website Q33270324", extraClaims: []map[string]any{instanceOfResult("Q2", "I1", "Q33270324")}, wantEmitted: true},
-		{name: "allows DNA database Q16335141", extraClaims: []map[string]any{instanceOfResult("Q2", "I1", "Q16335141")}, wantEmitted: true},
-		{name: "allows business Q4830453", extraClaims: []map[string]any{instanceOfResult("Q2", "I1", "Q4830453")}, wantEmitted: true},
-		{name: "allows newspaper Q11032", extraClaims: []map[string]any{instanceOfResult("Q2", "I1", "Q11032")}, wantEmitted: true},
-		{name: "allows television station Q1616075", extraClaims: []map[string]any{instanceOfResult("Q2", "I1", "Q1616075")}, wantEmitted: true},
-		{
-			name:        "deprecated excluded P31 does not suppress P127-only entity",
-			extraClaims: []map[string]any{withRank(instanceOfResult("Q2", "I1", "Q41176"), "deprecated")},
-			wantEmitted: true,
-		},
-		{
-			name: "excluded P31 does not suppress P355 subsidiary",
-			extraClaims: []map[string]any{
-				instanceOfResult("Q2", "I1", "Q11315"),
-				subsidiaryResult("Q2", "S1", "", "", false),
-			},
-			wantEmitted: true,
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			plugin, _ := newWikidataPlugin(t, ownedCandidateResponses(
-				ownerResult("Q2", "O1", "Q1", "Acme Holdings", "", "", false),
-				test.extraClaims...,
-			))
-			findings, err := plugin.Run(context.Background(), plugins.Input{OrgName: "Acme Holdings"})
-			require.NoError(t, err)
-			if test.wantEmitted {
-				require.Len(t, findings, 1)
-				assert.Equal(t, "ownedprop.example", findings[0].Value)
-			} else {
-				assert.Empty(t, findings)
-			}
-		})
-	}
-}
-
-func TestIsExcludedOwnedHost(t *testing.T) {
-	tests := []struct {
-		name     string
-		domain   string
-		expected bool
-	}{
-		{name: "hdl.loc.gov exact host", domain: "hdl.loc.gov", expected: true},
-		{name: "library.pressdisplay.com exact host", domain: "library.pressdisplay.com", expected: true},
-		{name: "web.archive.org exact host", domain: "web.archive.org", expected: true},
-		{name: "play.google.com exact host", domain: "play.google.com", expected: true},
-		{name: "apps.apple.com exact host", domain: "apps.apple.com", expected: true},
-		{name: "github.com root domain", domain: "github.com", expected: true},
-		{name: "subdomain of github.com", domain: "org.github.com", expected: true},
-		{name: "blogspot.com private PSL subdomain", domain: "googleprojectzero.blogspot.com", expected: true},
-		{name: "youtube.com with www prefix", domain: "www.youtube.com", expected: true},
-		{name: "allow lookalike suffix notgithub.com", domain: "notgithub.com", expected: false},
-		{name: "allow lookalike myarchive.org", domain: "myarchive.org", expected: false},
-		{name: "allow regular domain gedmatch.com", domain: "gedmatch.com", expected: false},
-		{name: "empty domain", domain: "", expected: false},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			assert.Equal(t, test.expected, isExcludedOwnedHost(test.domain))
-		})
-	}
-}
-
-func TestWikidataPlugin_Run_OwnedWebsiteFiltering(t *testing.T) {
-	t.Run("skips target active P856 eTLD+1 subdomains on P127-only but not on P355 subsidiaries", func(t *testing.T) {
-		endedTargetSite := websiteResult("Q1", "W_OLD", "https://oldbrand.example", false)
-		endedTargetSite["end"] = wikidataLiteral("2020-01-01T00:00:00Z")
-
-		plugin, _ := newWikidataPlugin(t, wikidataTestResponses{
-			companies: []map[string]any{companyResult("Q1", wikidataMatchLabel, "https://www.microsoft.com")},
-			subsidiaryDiscovery: []map[string]any{
-				discoveryResult("Q3"),
-			},
-			parentDiscovery: []map[string]any{},
-			ownerDiscovery: []map[string]any{
-				discoveryResult("Q2"),
-				discoveryResult("Q4"),
-			},
-			entityLabels: map[string]string{
-				"Q1": "Microsoft",
-				"Q2": "Microsoft Learn",
-				"Q3": "Azure Subsidiary",
-				"Q4": "BBC Owned Brand",
-			},
-			claims: []map[string]any{
-				websiteResult("Q1", "W_BBC", "https://www.bbc.co.uk", false),
-				endedTargetSite,
-				ownerResult("Q2", "O1", "Q1", "Microsoft", "", "", false),
-				websiteResult("Q2", "W1", "https://learn.microsoft.com", false),
-				websiteResult("Q2", "W2", "https://www.xbox.example", false),
-				websiteResult("Q2", "W3", "https://sub.oldbrand.example", false),
-				subsidiaryResult("Q3", "S1", "", "", false),
-				websiteResult("Q3", "W4", "https://azure.microsoft.com", false),
-				ownerResult("Q4", "O2", "Q1", "Microsoft", "", "", false),
-				websiteResult("Q4", "W5", "https://news.bbc.co.uk", false),
-				websiteResult("Q4", "W6", "https://independent.co.uk", false),
-			},
-		})
-
-		findings, err := plugin.Run(context.Background(), plugins.Input{OrgName: "Microsoft"})
-		require.NoError(t, err)
-		assert.Equal(t,
-			[]string{"azure.microsoft.com", "independent.co.uk", "sub.oldbrand.example", "xbox.example"},
-			findingDomains(findings),
-		)
-	})
-
-	t.Run("skips excluded third-party platform hosts on P127-only but allows them on P355 subsidiaries", func(t *testing.T) {
-		excludedURLs := []string{
-			"https://hdl.loc.gov/loc.ndnp/example",
-			"https://library.pressdisplay.com/example",
-			"https://web.archive.org/web/2020/example.com",
-			"https://play.google.com/store/apps/details?id=com.example",
-			"https://apps.apple.com/us/app/example/id123",
-			"https://github.com/acme/project",
-			"https://googleprojectzero.blogspot.com/",
-		}
-
-		claims := []map[string]any{
-			ownerResult("Q2", "O1", "Q1", "Microsoft", "", "", false),
-			subsidiaryResult("Q3", "S1", "", "", false),
-			websiteResult("Q3", "W_GH", "https://github.com", false),
-		}
-		for i, rawURL := range excludedURLs {
-			claims = append(claims, websiteResult("Q2", fmt.Sprintf("W_EX_%d", i), rawURL, false))
-		}
-
-		plugin, _ := newWikidataPlugin(t, wikidataTestResponses{
-			companies:           []map[string]any{companyResult("Q1", wikidataMatchLabel, "https://www.microsoft.com")},
-			subsidiaryDiscovery: []map[string]any{discoveryResult("Q3")},
-			parentDiscovery:     []map[string]any{},
-			ownerDiscovery:      []map[string]any{discoveryResult("Q2")},
-			entityLabels: map[string]string{
-				"Q1": "Microsoft",
-				"Q2": "Hosted Project",
-				"Q3": "GitHub",
-			},
-			claims: claims,
-		})
-
-		findings, err := plugin.Run(context.Background(), plugins.Input{OrgName: "Microsoft"})
-		require.NoError(t, err)
-		require.Len(t, findings, 1)
-		assert.Equal(t, "github.com", findings[0].Value)
-		assert.Equal(t, "Q3", findings[0].Data["wikidata_id"])
-		assert.Equal(t, "subsidiary", findings[0].Data["relationship_type"])
-	})
-}
-
-func TestWikidataPlugin_Run_SubsidiaryTakesPrecedenceOverOwnedOnSameDomain(t *testing.T) {
-	tests := []struct {
-		name         string
-		subsidiaryID string
-		ownedID      string
-	}{
-		{
-			name:         "owned (Q2, score 45) processed before subsidiary (Q9, score 40)",
-			subsidiaryID: "Q9",
-			ownedID:      "Q2",
-		},
-		{
-			name:         "subsidiary (Q2, score 40) processed before owned (Q9, score 45)",
-			subsidiaryID: "Q2",
-			ownedID:      "Q9",
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			plugin, _ := newWikidataPlugin(t, wikidataTestResponses{
-				companies:           []map[string]any{companyResult("Q1", wikidataMatchLabel, "https://acme.example")},
-				subsidiaryDiscovery: []map[string]any{discoveryResult(test.subsidiaryID)},
-				parentDiscovery:     []map[string]any{},
-				ownerDiscovery:      []map[string]any{discoveryResult(test.ownedID)},
-				entityLabels: map[string]string{
-					test.ownedID:      "Referenced Owned Property",
-					test.subsidiaryID: "Unreferenced Subsidiary",
-				},
-				claims: []map[string]any{
-					ownerResult(test.ownedID, "O1", "Q1", "Acme Holdings", "", "", true),
-					websiteResult(test.ownedID, "W1", "https://shared.example", true),
-					subsidiaryResult(test.subsidiaryID, "S1", "", "", false),
-					websiteResult(test.subsidiaryID, "W2", "https://shared.example", false),
-				},
-			})
-
-			findings, err := plugin.Run(context.Background(), plugins.Input{OrgName: "Acme Holdings"})
-			require.NoError(t, err)
-			require.Len(t, findings, 1)
-
-			assert.Equal(t, "shared.example", findings[0].Value)
-			assert.Equal(t, test.subsidiaryID, findings[0].Data["wikidata_id"])
-			assert.Equal(t, "subsidiary", findings[0].Data["relationship_type"])
-			assert.Equal(t, wikidataBaseScore, plugins.TotalConfidence(findings[0]))
-		})
-	}
-}
-
 func TestWikidataPlugin_Run_OwnedPropertyVerogenGEDmatch(t *testing.T) {
-	plugin, _ := newWikidataPlugin(t, wikidataTestResponses{
-		companies:           []map[string]any{companyResult("Q138520595", wikidataMatchLabel, "https://verogen.example")},
-		subsidiaryDiscovery: []map[string]any{},
-		parentDiscovery:     []map[string]any{},
-		ownerDiscovery:      []map[string]any{discoveryResult("Q53953540")},
-		entityLabels: map[string]string{
-			"Q138520595": "Verogen, Inc.",
-			"Q53953540":  "GEDmatch",
-		},
+	plugin, recorder := newWikidataPluginWithRecorder(t, wikidataTestResponses{
+		companies:    []map[string]any{companyResult("Q138520595", wikidataMatchLabel, "https://verogen.example")},
+		discovery:    map[string][]map[string]any{wdPropertyOwner: {discoveryResult("Q53953540")}},
+		entityLabels: map[string]string{"Q138520595": "Verogen, Inc.", "Q53953540": "GEDmatch"},
 		claims: []map[string]any{
 			instanceOfResult("Q53953540", "I1", "Q33270324"),
 			instanceOfResult("Q53953540", "I2", "Q16335141"),
@@ -1997,205 +589,607 @@ func TestWikidataPlugin_Run_OwnedPropertyVerogenGEDmatch(t *testing.T) {
 	require.Len(t, findings, 1)
 
 	finding := findings[0]
-	assert.Equal(t, plugins.FindingDomain, finding.Type)
 	assert.Equal(t, "gedmatch.com", finding.Value)
 	assert.Equal(t, 45, plugins.TotalConfidence(finding))
 	assert.True(t, plugins.NeedsReview(finding))
 	assert.Equal(t, "owned", finding.Data["relationship_type"])
 	assert.Equal(t, "GEDmatch", finding.Data["subsidiary"])
-	assert.Equal(t, "Q138520595", finding.Data["target_wikidata_id"])
-	assert.Equal(t, "Q53953540", finding.Data["wikidata_id"])
-	assert.Equal(t, "open_ended", finding.Data["relationship_status"])
 	assert.Equal(t, []string{"owned by (P127)"}, finding.Data["relationship_properties"])
 	require.Len(t, finding.Confidences, 1)
-	assert.True(t,
-		strings.HasPrefix(
-			finding.Confidences[0].Justification,
-			`Wikidata lists "GEDmatch" as owned by "Verogen, Inc." and lists "https://www.gedmatch.com/" as its official website (owned by (P127); Wikidata items Q138520595 and Q53953540).`,
-		),
-		"unexpected justification: %s",
+	assert.True(t, strings.HasPrefix(
 		finding.Confidences[0].Justification,
-	)
-	assert.Contains(t, finding.Confidences[0].Justification, "Wikidata does not provide an end date for the relationship.")
+		`Wikidata lists "GEDmatch" as owned by "Verogen, Inc." and lists "https://www.gedmatch.com/" as its official website (owned by (P127); Wikidata items Q138520595 and Q53953540).`,
+	))
 	assert.Contains(t, finding.Confidences[0].Justification, "source references for both")
+	assert.False(t, recorder.hasLabelsOnlyRequest())
 }
 
-func TestWikidataPlugin_Run_OwnedPropertyScoringAndMixedSubsidiary(t *testing.T) {
+func TestWikidataPlugin_DiscoverEntityIDs_QuerySelfLoopPartialAndNoCache(t *testing.T) {
+	t.Run("discoveryQuery P127 clauses and validation", func(t *testing.T) {
+		query := discoveryQuery("Q138520595", wdPropertyOwner)
+		for _, clause := range []string{
+			"p:P127", "wikibase:BestRank", "ps:P127 wd:Q138520595", "wdt:P856 ?website",
+			"FILTER(?entity != wd:Q138520595)", "FILTER NOT EXISTS", "pq:P582", "FILTER(?end < NOW())", "LIMIT 500",
+		} {
+			assert.Contains(t, query, clause)
+		}
+		assert.Empty(t, discoveryQuery("Q1 } UNION { ?entity ?p ?o", wdPropertyParent))
+		assert.Empty(t, discoveryQuery("Q1 } UNION { ?entity ?p ?o", wdPropertyOwner))
+		assert.Empty(t, discoveryQuery("Q0", wdPropertyOwner))
+		assert.Empty(t, discoveryQuery("Q248", "P999"))
+		assert.NotEmpty(t, discoveryQuery("Q248", wdPropertySubsidiary))
+		assert.NotEmpty(t, discoveryQuery("Q248", wdPropertyParent))
+	})
+
+	t.Run("strips self-loops with partial=false", func(t *testing.T) {
+		for _, tc := range []struct {
+			disc map[string][]map[string]any
+			want []string
+		}{
+			{map[string][]map[string]any{wdPropertySubsidiary: {discoveryResult("Q1")}, wdPropertyParent: {discoveryResult("Q1"), discoveryResult("Q2")}, wdPropertyOwner: {discoveryResult("Q1"), discoveryResult("Q3")}}, []string{"Q2", "Q3"}},
+			{map[string][]map[string]any{wdPropertyOwner: {discoveryResult("Q1")}}, []string{}},
+		} {
+			plugin, _ := newWikidataPlugin(t, wikidataTestResponses{discovery: tc.disc})
+			ids, partial, err := plugin.discoverEntityIDs(context.Background(), "Q1")
+			require.NoError(t, err)
+			assert.False(t, partial)
+			assert.Equal(t, tc.want, ids)
+		}
+	})
+
+	t.Run("partial SPARQL failures (1/3 and 2/3) return partial=true and skip cache", func(t *testing.T) {
+		oneFail, _ := newWikidataPlugin(t, wikidataTestResponses{
+			failSPARQL: map[string]int{wdPropertySubsidiary: http.StatusBadRequest},
+			discovery:  map[string][]map[string]any{wdPropertyParent: {discoveryResult("Q2")}, wdPropertyOwner: {discoveryResult("Q3")}},
+		})
+		ids, partial, err := oneFail.discoverEntityIDs(context.Background(), "Q1")
+		require.NoError(t, err)
+		assert.True(t, partial)
+		assert.Equal(t, []string{"Q2", "Q3"}, ids)
+
+		plugin, requestCount := newWikidataPlugin(t, wikidataTestResponses{
+			companies:  []map[string]any{companyResult("Q1", wikidataMatchLabel, "https://acme.example")},
+			failSPARQL: map[string]int{wdPropertySubsidiary: http.StatusBadRequest, wdPropertyParent: http.StatusBadRequest},
+			discovery:  map[string][]map[string]any{wdPropertyOwner: {discoveryResult("Q2")}},
+			claims:     []map[string]any{websiteResult("Q2", "W1", "https://owned.example", false), ownerResult("Q2", "O1", "Q1", "Acme Holdings", "", "", false)},
+		})
+		ids, partial, err = plugin.discoverEntityIDs(context.Background(), "Q1")
+		require.NoError(t, err)
+		assert.True(t, partial)
+		assert.Equal(t, []string{"Q2"}, ids)
+
+		before := requestCount()
+		first, err := plugin.Run(context.Background(), plugins.Input{OrgName: "Acme Holdings"})
+		require.NoError(t, err)
+		require.Len(t, first, 1)
+		assert.Equal(t, "owned.example", first[0].Value)
+		afterFirst := requestCount()
+
+		second, err := plugin.Run(context.Background(), plugins.Input{OrgName: "Acme Holdings"})
+		require.NoError(t, err)
+		require.Len(t, second, 1)
+		assert.Equal(t, afterFirst-before, requestCount()-afterFirst, "partial discovery results must not be cached")
+	})
+
+	t.Run("all 3 failing returns error and Run returns nil", func(t *testing.T) {
+		plugin, _ := newWikidataPlugin(t, wikidataTestResponses{
+			companies:  []map[string]any{companyResult("Q1", wikidataMatchLabel, "https://acme.example")},
+			failSPARQL: map[string]int{wdPropertySubsidiary: http.StatusBadRequest, wdPropertyParent: http.StatusBadRequest, wdPropertyOwner: http.StatusBadRequest},
+		})
+		ids, partial, err := plugin.discoverEntityIDs(context.Background(), "Q1")
+		assert.ErrorContains(t, err, "all relationship discovery queries failed")
+		assert.False(t, partial)
+		assert.Nil(t, ids)
+		findings, runErr := plugin.Run(context.Background(), plugins.Input{OrgName: "Acme Holdings"})
+		assert.NoError(t, runErr)
+		assert.Nil(t, findings)
+	})
+}
+
+func TestWikidataPlugin_Run_BatchesEntityFetchesAt25(t *testing.T) {
+	const candidateCount = 26
+	ownerDisc := make([]map[string]any, 0, candidateCount)
+	claims := make([]map[string]any, 0, candidateCount*2+2)
+	labels := make(map[string]string, candidateCount)
+	candidateIDs := make([]string, 0, candidateCount)
+
+	for i := range candidateCount {
+		id := fmt.Sprintf("Q%d", 100+i)
+		candidateIDs = append(candidateIDs, id)
+		labels[id] = fmt.Sprintf("Owned %02d", i)
+		ownerDisc = append(ownerDisc, discoveryResult(id))
+		claims = append(claims,
+			ownerResult(id, fmt.Sprintf("O%d", i), "Q1", "Acme Holdings", "", "", false),
+			websiteResult(id, fmt.Sprintf("W%d", i), fmt.Sprintf("https://prop%02d.example", i), false),
+		)
+	}
+	claims = append(claims,
+		ownerResult("Q125", "OX1", "Q888", "External Owner", "", "", false),
+		parentResult("Q125", "PX1", "Q999", "External Parent", "", "", false),
+	)
+
+	plugin, recorder := newWikidataPluginWithRecorder(t, wikidataTestResponses{
+		companies:    []map[string]any{companyResult("Q1", wikidataMatchLabel, "https://acme.example")},
+		discovery:    map[string][]map[string]any{wdPropertyOwner: ownerDisc},
+		entityLabels: labels,
+		claims:       claims,
+	})
+	findings, err := plugin.Run(context.Background(), plugins.Input{OrgName: "Acme Holdings"})
+	require.NoError(t, err)
+	assert.Len(t, findings, candidateCount-1)
+	assert.False(t, recorder.hasLabelsOnlyRequest())
+	batches := recorder.batchesForProps("labels|claims")
+	require.Len(t, batches, 2)
+	assert.Equal(t, []int{wikidataBatchSize, 2}, []int{len(batches[0]), len(batches[1])})
+
+	direct, directRec := newWikidataPluginWithRecorder(t, wikidataTestResponses{entityLabels: labels, claims: claims})
+	docs, err := direct.fetchEntities(context.Background(), candidateIDs, "labels|claims")
+	require.NoError(t, err)
+	assert.Len(t, docs, candidateCount)
+	dBatches := directRec.batchesForProps("labels|claims")
+	require.Len(t, dBatches, 2)
+	assert.Equal(t, []int{wikidataBatchSize, 1}, []int{len(dBatches[0]), len(dBatches[1])})
+}
+
+func TestBuildFindings_DirectChildReconciliation(t *testing.T) {
+	past := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	aff := func(prop, id, name string) []affiliationClaim {
+		return []affiliationClaim{{property: prop, entityID: id, name: name}}
+	}
+	child := func(id, name, domain, relProp string, affs []affiliationClaim) entityEvidence {
+		e := testEntity(id, name, domain, relationshipClaim{property: relProp})
+		e.affiliations = affs
+		return e
+	}
 	tests := []struct {
-		name           string
-		claims         []map[string]any
-		wantScore      int
-		wantType       string
-		wantProps      []string
-		wantContains   []string
-		wantNotContain []string
+		name      string
+		entities  []entityEvidence
+		want      []string
+		wantTypes map[string]string
 	}{
 		{
-			name: "unreferenced P127-only scores 35",
-			claims: []map[string]any{
-				websiteResult("Q2", "W1", "https://ownedprop.example", false),
-				ownerResult("Q2", "O1", "Q1", "Acme Holdings", "", "", false),
+			"grandchild P127 + P749 to verified direct P749 child (Fox/Disney)",
+			[]entityEvidence{
+				testEntity("Q2", "Fox Broadcasting", "fox.example", relationshipClaim{property: wdPropertyParent}),
+				child("Q3", "Fox News", "foxnews.example", wdPropertyOwner, aff(wdPropertyParent, "Q2", "Fox Broadcasting")),
 			},
-			wantScore:      wikidataOwnedBaseScore,
-			wantType:       "owned",
-			wantProps:      []string{"owned by (P127)"},
-			wantContains:   []string{"as owned by"},
-			wantNotContain: []string{"as a subsidiary of", "source reference"},
+			[]string{"fox.example", "foxnews.example"},
+			map[string]string{"fox.example": "subsidiary", "foxnews.example": "owned"},
 		},
 		{
-			name: "single-side referenced P127-only scores 40",
-			claims: []map[string]any{
-				websiteResult("Q2", "W1", "https://ownedprop.example", false),
-				ownerResult("Q2", "O1", "Q1", "Acme Holdings", "", "", true),
+			"direct P355 + competing P127 to verified direct P355 child (Walmart Chile/Lider)",
+			[]entityEvidence{
+				testEntity("Q2", "Walmart Chile", "walmartchile.example", relationshipClaim{property: wdPropertySubsidiary}),
+				child("Q3", "Lider", "lider.example", wdPropertySubsidiary, aff(wdPropertyOwner, "Q2", "Walmart Chile")),
 			},
-			wantScore:    wikidataOwnedBaseScore + wikidataReferenceScore,
-			wantType:     "owned",
-			wantProps:    []string{"owned by (P127)"},
-			wantContains: []string{"as owned by", "source reference for part of this information"},
+			[]string{"lider.example", "walmartchile.example"},
+			map[string]string{"walmartchile.example": "subsidiary", "lider.example": "subsidiary"},
 		},
 		{
-			name: "mixed P355 and P127 unreferenced uses subsidiary wording and base score 40 without reciprocal bonus",
-			claims: []map[string]any{
-				websiteResult("Q2", "W1", "https://ownedprop.example", false),
-				subsidiaryResult("Q2", "S1", "", "", false),
-				ownerResult("Q2", "O1", "Q1", "Acme Holdings", "", "", false),
+			"conflicting JV intermediate suppresses grandchild (ESPN LLC)",
+			[]entityEvidence{
+				child("Q2", "ESPN, LLC", "espn.example", wdPropertySubsidiary, aff(wdPropertyParent, "Q99", "Hearst")),
+				child("Q3", "ESPN+", "espnplus.example", wdPropertyOwner, aff(wdPropertyParent, "Q2", "ESPN, LLC")),
 			},
-			wantScore:      wikidataBaseScore,
-			wantType:       "subsidiary",
-			wantProps:      []string{"owned by (P127)", "subsidiary (P355)"},
-			wantContains:   []string{"as a subsidiary of", "owned by (P127)", "subsidiary (P355)"},
-			wantNotContain: []string{"as owned by", "both organizations' Wikidata records"},
+			[]string{}, nil,
 		},
 		{
-			name: "mixed P355, P749, and P127 referenced scores max 60 with subsidiary wording",
-			claims: []map[string]any{
-				websiteResult("Q2", "W1", "https://ownedprop.example", true),
-				subsidiaryResult("Q2", "S1", "", "", true),
-				parentResult("Q2", "P1", "Q1", "Acme Holdings", "", "", true),
-				ownerResult("Q2", "O1", "Q1", "Acme Holdings", "", "", true),
+			"strict 1-level boundary suppresses 2nd-level great-grandchild",
+			[]entityEvidence{
+				testEntity("Q2", "Child", "child.example", relationshipClaim{property: wdPropertySubsidiary}),
+				child("Q3", "Grandchild", "grandchild.example", wdPropertySubsidiary, aff(wdPropertyParent, "Q2", "Child")),
+				child("Q4", "Great-Grandchild", "greatgrandchild.example", wdPropertyOwner, aff(wdPropertyParent, "Q3", "Grandchild")),
 			},
-			wantScore:      wikidataMaxScore,
-			wantType:       "subsidiary",
-			wantProps:      []string{"owned by (P127)", "parent organization (P749)", "subsidiary (P355)"},
-			wantContains:   []string{"as a subsidiary of", "both organizations' Wikidata records", "source references for both"},
-			wantNotContain: []string{"as owned by"},
+			[]string{"child.example", "grandchild.example"}, nil,
+		},
+		{
+			"P127-only intermediate rejected",
+			[]entityEvidence{
+				testEntity("Q2", "Owned Brand", "ownedbrand.example", relationshipClaim{property: wdPropertyOwner}),
+				child("Q3", "Sub-Brand", "subbrand.example", wdPropertyOwner, aff(wdPropertyParent, "Q2", "Owned Brand")),
+			},
+			[]string{"ownedbrand.example"},
+			map[string]string{"ownedbrand.example": "owned"},
+		},
+		{
+			"conflicting intermediate with undated P355 and ended P127 suppresses both",
+			[]entityEvidence{
+				testEntity("Q2", "Conflicting Sub", "conflicting.example", relationshipClaim{property: wdPropertySubsidiary}, relationshipClaim{datedClaim: datedClaim{end: past}, property: wdPropertyOwner}),
+				child("Q3", "Grandchild", "grandchild.example", wdPropertyOwner, aff(wdPropertyParent, "Q2", "Conflicting Sub")),
+			},
+			[]string{}, nil,
 		},
 	}
 
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			plugin, _ := newWikidataPlugin(t, wikidataTestResponses{
-				companies:           []map[string]any{companyResult("Q1", wikidataMatchLabel, "https://acme.example")},
-				subsidiaryDiscovery: []map[string]any{discoveryResult("Q2")},
-				parentDiscovery:     []map[string]any{},
-				ownerDiscovery:      []map[string]any{discoveryResult("Q2")},
-				claims:              test.claims,
-			})
-
-			findings, err := plugin.Run(context.Background(), plugins.Input{OrgName: "Acme Holdings"})
-			require.NoError(t, err)
-			require.Len(t, findings, 1)
-
-			finding := findings[0]
-			assert.Equal(t, test.wantScore, plugins.TotalConfidence(finding))
-			assert.True(t, plugins.NeedsReview(finding))
-			assert.Equal(t, test.wantType, finding.Data["relationship_type"])
-			assert.Equal(t, test.wantProps, finding.Data["relationship_properties"])
-			require.Len(t, finding.Confidences, 1)
-			justification := finding.Confidences[0].Justification
-			for _, fragment := range test.wantContains {
-				assert.Contains(t, justification, fragment)
-			}
-			for _, fragment := range test.wantNotContain {
-				assert.NotContains(t, justification, fragment)
+	plugin, target := testWikidataPlugin(), companyResolution{id: "Q1", matchKind: wikidataMatchLabel}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			findings := plugin.buildFindings("Acme Holdings", target, wikidataEvidence{entities: tc.entities})
+			assert.Equal(t, tc.want, findingDomains(findings))
+			for _, f := range findings {
+				if wantType, ok := tc.wantTypes[f.Value]; ok {
+					assert.Equal(t, wantType, f.Data["relationship_type"])
+				}
 			}
 		})
 	}
 }
 
-func TestClassifyClaim(t *testing.T) {
+func TestBuildFindings_OwnedFiltersAndScoring(t *testing.T) {
+	plugin, target := testWikidataPlugin(), companyResolution{id: "Q1", matchKind: wikidataMatchLabel}
+	past, future := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	prop := func(r float64) proportionClaim { return proportionClaim{present: true, valid: true, ratio: r} }
+	runOne := func(e entityEvidence) []plugins.Finding {
+		return plugin.buildFindings("Acme", target, wikidataEvidence{entities: []entityEvidence{e}})
+	}
+
+	t.Run("P1107 proportion filtering", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			rels []relationshipClaim
+			want bool
+		}{
+			{"absent allowed", []relationshipClaim{{property: wdPropertyOwner}}, true},
+			{"0.49 suppressed", []relationshipClaim{{property: wdPropertyOwner, proportion: prop(0.49)}}, false},
+			{"0.50 allowed", []relationshipClaim{{property: wdPropertyOwner, proportion: prop(0.50)}}, true},
+			{"invalid fail-closed", []relationshipClaim{{property: wdPropertyOwner, proportion: proportionClaim{present: true}}}, false},
+			{"multi-claim minority suppressed", []relationshipClaim{{property: wdPropertyOwner, proportion: prop(1.0)}, {property: wdPropertyOwner, proportion: prop(0.40)}}, false},
+			{"ended minority ignored after reacquisition", []relationshipClaim{
+				{datedClaim: datedClaim{start: time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)}, property: wdPropertyOwner, proportion: prop(1.0)},
+				{datedClaim: datedClaim{end: past}, property: wdPropertyOwner, proportion: prop(0.20)},
+			}, true},
+			{"P355 bypasses minority P1107", []relationshipClaim{{property: wdPropertySubsidiary}, {property: wdPropertyOwner, proportion: prop(0.25)}}, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				assert.Equal(t, tc.want, len(runOne(testEntity("Q2", "Prop", "prop.example", tc.rels...))) == 1)
+			})
+		}
+	})
+
+	t.Run("P31 instance type filtering", func(t *testing.T) {
+		for _, qid := range []string{"Q14296", "Q29469", "Q253623", "Q43305660", "Q11315", "Q19860854", "Q41176", "Q1021645", "Q1497364", "Q11755959"} {
+			e := testEntity("Q2", "Excluded", "prop.example", relationshipClaim{property: wdPropertyOwner})
+			e.instanceTypes = []string{qid}
+			assert.Empty(t, runOne(e), qid)
+		}
+		for _, qid := range []string{"Q33270324", "Q16335141", "Q4830453", "Q11032", "Q1616075"} {
+			e := testEntity("Q2", "Allowed", "prop.example", relationshipClaim{property: wdPropertyOwner})
+			e.instanceTypes = []string{qid}
+			assert.Len(t, runOne(e), 1, qid)
+		}
+		sub := testEntity("Q2", "Mall Sub", "mall.example", relationshipClaim{property: wdPropertySubsidiary})
+		sub.instanceTypes = []string{"Q11315"}
+		assert.Len(t, runOne(sub), 1)
+	})
+
+	t.Run("target root skip and excluded hosts on P127-only vs P355 bypass", func(t *testing.T) {
+		endedStmt := stmtStr(t, "https://oldbrand.example", "normal")
+		endedStmt.Qualifiers[wdPropertyEndTime] = []entitySnak{{SnakType: "value", DataValue: entityDataValue{Value: mustJSON(t, entityTimeValue{Time: "+2020-01-01T00:00:00Z"})}}}
+		targetRoots := extractTargetRootDomains(entityDocument{Claims: map[string][]entityStatement{
+			wdPropertyOfficialWebsite: {stmtStr(t, "https://www.microsoft.com", "normal"), stmtStr(t, "https://www.bbc.co.uk", "normal"), endedStmt},
+		}}, wikidataTestNow)
+		mkSites := func(domains ...string) []websiteClaim {
+			out := make([]websiteClaim, 0, len(domains))
+			for _, d := range domains {
+				out = append(out, websiteClaim{url: "https://" + d, domain: d})
+			}
+			return out
+		}
+		findings := plugin.buildFindings("Microsoft", target, wikidataEvidence{
+			targetRootDomains: targetRoots,
+			entities: []entityEvidence{
+				{id: "Q2", name: "Owned", relationships: []relationshipClaim{{property: wdPropertyOwner}}, websites: mkSites("learn.microsoft.com", "news.bbc.co.uk", "hdl.loc.gov", "github.com", "googleprojectzero.blogspot.com", "xbox.example", "independent.co.uk", "sub.oldbrand.example")},
+				{id: "Q3", name: "Sub", relationships: []relationshipClaim{{property: wdPropertySubsidiary}}, websites: mkSites("azure.microsoft.com", "github.com")},
+			},
+		})
+		assert.Equal(t, []string{"azure.microsoft.com", "github.com", "independent.co.uk", "sub.oldbrand.example", "xbox.example"}, findingDomains(findings))
+	})
+
+	t.Run("non-current P127 suppressed and active emitted", func(t *testing.T) {
+		for name, dc := range map[string]datedClaim{
+			"ended": {end: past, referenced: true}, "endedUnknown": {endedUnknown: true, referenced: true},
+			"future": {start: future, referenced: true}, "deprecated": {rank: "deprecated", referenced: true},
+		} {
+			assert.Empty(t, runOne(testEntity("Q2", name, "prop.example", relationshipClaim{datedClaim: dc, property: wdPropertyOwner})), name)
+		}
+		active := runOne(testEntity("Q2", "Active", "prop.example", relationshipClaim{datedClaim: datedClaim{end: future}, property: wdPropertyOwner}))
+		require.Len(t, active, 1)
+		assert.Equal(t, "active", active[0].Data["relationship_status"])
+		assert.Equal(t, wikidataOwnedBaseScore, plugins.TotalConfidence(active[0]))
+		assert.Contains(t, active[0].Confidences[0].Justification, "dates the relationship through January 2027")
+	})
+
+	t.Run("subsidiary beats owned on same domain in both processing orders", func(t *testing.T) {
+		for _, pair := range [][2]string{{"Q9", "Q2"}, {"Q2", "Q9"}} {
+			subID, ownedID := pair[0], pair[1]
+			entities := []entityEvidence{
+				{id: ownedID, name: "Owned", relationships: []relationshipClaim{{datedClaim: datedClaim{referenced: true}, property: wdPropertyOwner}}, websites: testSite("shared.example", true)},
+				testEntity(subID, "Sub", "shared.example", relationshipClaim{property: wdPropertySubsidiary}),
+			}
+			if subID < ownedID {
+				entities[0], entities[1] = entities[1], entities[0]
+			}
+			findings := plugin.buildFindings("Acme", target, wikidataEvidence{entities: entities})
+			require.Len(t, findings, 1)
+			assert.Equal(t, subID, findings[0].Data["wikidata_id"])
+			assert.Equal(t, "subsidiary", findings[0].Data["relationship_type"])
+			assert.Equal(t, wikidataBaseScore, plugins.TotalConfidence(findings[0]))
+		}
+	})
+
+	t.Run("owned vs mixed scoring and justification", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, relType, has, notHas string
+			rels                       []relationshipClaim
+			siteRef                    bool
+			score                      int
+			props                      []string
+		}{
+			{"unref P127=35", "owned", "as owned by", "source reference", []relationshipClaim{{property: wdPropertyOwner}}, false, 35, []string{"owned by (P127)"}},
+			{"one-ref P127=40", "owned", "part of this information", "as a subsidiary of", []relationshipClaim{{datedClaim: datedClaim{referenced: true}, property: wdPropertyOwner}}, false, 40, []string{"owned by (P127)"}},
+			{"both-ref P127=45", "owned", "source references for both", "as a subsidiary of", []relationshipClaim{{datedClaim: datedClaim{referenced: true}, property: wdPropertyOwner}}, true, 45, []string{"owned by (P127)"}},
+			{"mixed P355+P127=40", "subsidiary", "as a subsidiary of", "both organizations' Wikidata records", []relationshipClaim{{property: wdPropertySubsidiary}, {property: wdPropertyOwner}}, false, 40, []string{"owned by (P127)", "subsidiary (P355)"}},
+			{"mixed P355+P749+P127=60", "subsidiary", "both organizations' Wikidata records", "as owned by", []relationshipClaim{
+				{datedClaim: datedClaim{referenced: true}, property: wdPropertySubsidiary},
+				{datedClaim: datedClaim{referenced: true}, property: wdPropertyParent},
+				{datedClaim: datedClaim{referenced: true}, property: wdPropertyOwner},
+			}, true, 60, []string{"owned by (P127)", "parent organization (P749)", "subsidiary (P355)"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				findings := runOne(entityEvidence{id: "Q2", name: "Prop", relationships: tc.rels, websites: testSite("prop.example", tc.siteRef)})
+				require.Len(t, findings, 1)
+				assert.Equal(t, tc.score, plugins.TotalConfidence(findings[0]))
+				assert.Equal(t, tc.relType, findings[0].Data["relationship_type"])
+				assert.Equal(t, tc.props, findings[0].Data["relationship_properties"])
+				assert.Contains(t, findings[0].Confidences[0].Justification, tc.has)
+				assert.NotContains(t, findings[0].Confidences[0].Justification, tc.notHas)
+			})
+		}
+	})
+}
+
+func TestAddCandidateClaims_PreferredRank(t *testing.T) {
+	t.Run("bestRankStatements", func(t *testing.T) {
+		got := bestRankStatements([]entityStatement{
+			{ID: "S1", Rank: "normal"}, {ID: "S2", Rank: "preferred"},
+			{ID: "S3", Rank: "http://wikiba.se/ontology#PreferredRank"}, {ID: "S4", Rank: "deprecated"},
+		})
+		require.Len(t, got, 2)
+		assert.Equal(t, []string{"S2", "S3"}, []string{got[0].ID, got[1].ID})
+		assert.Empty(t, bestRankStatements([]entityStatement{{ID: "S1", Rank: "http://wikiba.se/ontology#DeprecatedRank"}}))
+		normalOnly := bestRankStatements([]entityStatement{{ID: "S1", Rank: "normal"}, {ID: "S2", Rank: "deprecated"}})
+		require.Len(t, normalOnly, 1)
+		assert.Equal(t, "S1", normalOnly[0].ID)
+	})
+
+	plugin, target := testWikidataPlugin(), companyResolution{id: "Q1", matchKind: wikidataMatchLabel}
+	runDocs := func(ids []string, docs map[string]entityDocument) []plugins.Finding {
+		return plugin.buildFindings("Acme", target, wikidataEvidence{entities: buildEntityEvidence("Q1", ids, docs)})
+	}
+	ownedProp := func(id, rank, amount string) entityStatement {
+		s := stmtID(t, id, rank)
+		s.Qualifiers[wdPropertyProportion] = []entitySnak{propSnak(t, amount, wdUnitRatio)}
+		return s
+	}
+
+	t.Run("P749 and P127 preferred supersede stale normal affiliations and proportions", func(t *testing.T) {
+		docs := map[string]entityDocument{
+			"Q1": {ID: "Q1", Labels: map[string]entityLabel{"en": {Value: "Acme"}}},
+			"Q2": {ID: "Q2", Claims: map[string][]entityStatement{
+				wdPropertyParent:          {stmtID(t, "Q1", "preferred"), stmtID(t, "Q99", "normal")},
+				wdPropertyOfficialWebsite: {stmtStr(t, "https://zenimax.example", "normal")},
+			}},
+			"Q3": {ID: "Q3", Claims: map[string][]entityStatement{
+				wdPropertyOwner:           {stmtID(t, "Q1", "preferred"), stmtID(t, "Q99", "normal")},
+				wdPropertyInstanceOf:      {stmtID(t, "Q41176", "deprecated")}, // deprecated excluded P31 ignored
+				wdPropertyOfficialWebsite: {stmtStr(t, "https://fxx.example", "normal")},
+			}},
+			"Q4": {ID: "Q4", Claims: map[string][]entityStatement{
+				wdPropertyOwner:           {ownedProp("Q1", "preferred", "+0.15"), ownedProp("Q1", "normal", "+1")}, // Seiyu -> suppressed
+				wdPropertyOfficialWebsite: {stmtStr(t, "https://seiyu.example", "normal")},
+			}},
+			"Q5": {ID: "Q5", Claims: map[string][]entityStatement{
+				wdPropertyOwner:           {ownedProp("Q1", "preferred", "+1"), ownedProp("Q1", "normal", "+0.15")}, // majority upgrade -> emitted
+				wdPropertyOfficialWebsite: {stmtStr(t, "https://majority.example", "normal")},
+			}},
+			"Q6": {ID: "Q6", Claims: map[string][]entityStatement{
+				wdPropertyOwner:           {stmtID(t, "Q1", "normal"), stmtID(t, "Q99", "preferred")}, // preferred competing owner -> suppressed
+				wdPropertyOfficialWebsite: {stmtStr(t, "https://divested.example", "normal")},
+			}},
+		}
+		assert.Equal(t, []string{"fxx.example", "majority.example", "zenimax.example"}, findingDomains(runDocs([]string{"Q2", "Q3", "Q4", "Q5", "Q6"}, docs)))
+	})
+
+	t.Run("P856 and P355 preserve normal statements alongside preferred and exclude deprecated", func(t *testing.T) {
+		docs := map[string]entityDocument{
+			"Q1": {ID: "Q1", Claims: map[string][]entityStatement{
+				wdPropertySubsidiary: {stmtID(t, "Q2", "preferred"), stmtID(t, "Q3", "normal"), stmtID(t, "Q4", "deprecated")},
+			}},
+			"Q2": {ID: "Q2", Labels: map[string]entityLabel{"en": {Value: "Sam's Club"}}, Claims: map[string][]entityStatement{
+				wdPropertyOfficialWebsite: {
+					stmtStr(t, "https://www.samsclub.com", "preferred"),
+					stmtStr(t, "https://www.sams.com.mx", "normal"),
+					stmtStr(t, "https://photo.samsclub.com", "normal"),
+					stmtStr(t, "https://deprecated.samsclub.example", "deprecated"),
+				},
+			}},
+			"Q3": {ID: "Q3", Claims: map[string][]entityStatement{wdPropertyOfficialWebsite: {stmtStr(t, "https://beta.example", "normal")}}},
+			"Q4": {ID: "Q4", Claims: map[string][]entityStatement{wdPropertyOfficialWebsite: {stmtStr(t, "https://gone.example", "normal")}}},
+		}
+		assert.Equal(t, []string{"beta.example", "photo.samsclub.com", "sams.com.mx", "samsclub.com"}, findingDomains(runDocs([]string{"Q2", "Q3", "Q4"}, docs)))
+	})
+}
+
+func TestUnknownEndDateQualifiers(t *testing.T) {
+	someStmt := stmtID(t, "Q1", "normal")
+	someStmt.Qualifiers[wdPropertyEndTime] = []entitySnak{{SnakType: "somevalue"}}
+	noValStmt := stmtID(t, "Q1", "normal")
+	noValStmt.Qualifiers[wdPropertyEndTime] = []entitySnak{{SnakType: "novalue"}}
+
+	someClaim, noValClaim := datedClaimFromStatement(someStmt), datedClaimFromStatement(noValStmt)
+	assert.True(t, someClaim.endedUnknown)
+	assert.False(t, noValClaim.endedUnknown)
+	assert.Equal(t, claimEnded, classifyClaim(someClaim, wikidataTestNow))
+	assert.Equal(t, claimOpenEnded, classifyClaim(noValClaim, wikidataTestNow))
+
+	endedOnly := assessRelationship(entityEvidence{
+		id: "Q2", name: "Former", relationships: []relationshipClaim{{datedClaim: someClaim, property: wdPropertyOwner}},
+	}, "Q1", wikidataTestNow, nil)
+	assert.Equal(t, wikidataEndedScore, endedOnly.score)
+	assert.Equal(t, "ended", endedOnly.status)
+	assert.Equal(t, "Wikidata records this relationship as ended.", endedOnly.note)
+
+	conflict := assessRelationship(entityEvidence{
+		id: "Q2", name: "Reacquired?", relationships: []relationshipClaim{
+			{datedClaim: someClaim, property: wdPropertyParent},
+			{datedClaim: datedClaim{start: time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)}, property: wdPropertyParent},
+		},
+	}, "Q1", wikidataTestNow, nil)
+	assert.Equal(t, wikidataEndedScore, conflict.score)
+	assert.Equal(t, "conflicting", conflict.status)
+	assert.Contains(t, conflict.note, "also records this relationship as ended")
+
+	docs := map[string]entityDocument{
+		"Q1": {ID: "Q1"},
+		"Q2": {ID: "Q2", Claims: map[string][]entityStatement{
+			wdPropertyOwner:           {someStmt},
+			wdPropertyOfficialWebsite: {stmtStr(t, "https://ended-unknown.example", "normal")},
+		}},
+	}
+	assert.Empty(t, testWikidataPlugin().buildFindings("Acme", companyResolution{id: "Q1"}, wikidataEvidence{
+		entities: buildEntityEvidence("Q1", []string{"Q2"}, docs),
+	}))
+}
+
+func TestStatementQualifierProportion(t *testing.T) {
+	stmt := func(snaks ...entitySnak) entityStatement {
+		return entityStatement{Qualifiers: map[string][]entitySnak{wdPropertyProportion: snaks}}
+	}
 	tests := []struct {
+		name string
+		s    entityStatement
+		want proportionClaim
+	}{
+		{"absent", entityStatement{}, proportionClaim{}},
+		{"ratio 0.49", stmt(propSnak(t, "+0.49", wdUnitRatio)), proportionClaim{present: true, valid: true, ratio: 0.49}},
+		{"ratio 0.50", stmt(propSnak(t, "+0.50", wdUnitRatio)), proportionClaim{present: true, valid: true, ratio: 0.50}},
+		{"ratio 1", stmt(propSnak(t, "1", wdUnitRatio)), proportionClaim{present: true, valid: true, ratio: 1.0}},
+		{"ratio +5.6 Carrefour", stmt(propSnak(t, "+5.6", wdUnitRatio)), proportionClaim{present: true}},
+		{"ratio +12.54 Ruangguru", stmt(propSnak(t, "+12.54", wdUnitRatio)), proportionClaim{present: true}},
+		{"percent 49.9", stmt(propSnak(t, "+49.9", wdUnitPercent)), proportionClaim{present: true, valid: true, ratio: 0.499}},
+		{"percent 50", stmt(propSnak(t, "+50", wdUnitPercent)), proportionClaim{present: true, valid: true, ratio: 0.50}},
+		{"percent 100", stmt(propSnak(t, "+100", wdUnitPercent)), proportionClaim{present: true, valid: true, ratio: 1.0}},
+		{"percent 101", stmt(propSnak(t, "+101", wdUnitPercent)), proportionClaim{present: true}},
+		{"zero", stmt(propSnak(t, "0", wdUnitRatio)), proportionClaim{present: true}},
+		{"negative", stmt(propSnak(t, "-0.5", wdUnitRatio)), proportionClaim{present: true}},
+		{"double plus ++0.50", stmt(propSnak(t, "++0.50", wdUnitRatio)), proportionClaim{present: true}},
+		{"NaN", stmt(propSnak(t, "NaN", wdUnitRatio)), proportionClaim{present: true}},
+		{"Inf", stmt(propSnak(t, "+Inf", wdUnitRatio)), proportionClaim{present: true}},
+		{"somevalue DFKI", stmt(entitySnak{SnakType: "somevalue"}), proportionClaim{present: true}},
+		{"novalue", stmt(entitySnak{SnakType: "novalue"}), proportionClaim{present: true}},
+		{"unknown unit", stmt(propSnak(t, "+0.75", "http://www.wikidata.org/entity/Q999")), proportionClaim{present: true}},
+		{"multiple qualifiers", stmt(propSnak(t, "+0.80", wdUnitRatio), propSnak(t, "+0.90", wdUnitRatio)), proportionClaim{present: true}},
+		{"malformed JSON", stmt(entitySnak{SnakType: "value", DataValue: entityDataValue{Value: json.RawMessage(`"bad"`)}}), proportionClaim{present: true}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := statementQualifierProportion(tc.s)
+			assert.Equal(t, tc.want.present, got.present)
+			assert.Equal(t, tc.want.valid, got.valid)
+			assert.InDelta(t, tc.want.ratio, got.ratio, 1e-9)
+		})
+	}
+}
+
+func TestIsExcludedOwnedHost(t *testing.T) {
+	for _, tc := range []struct {
+		domain string
+		want   bool
+	}{
+		{"hdl.loc.gov", true}, {"library.pressdisplay.com", true}, {"web.archive.org", true},
+		{"play.google.com", true}, {"apps.apple.com", true}, {"github.com", true},
+		{"org.github.com", true}, {"googleprojectzero.blogspot.com", true}, {"www.youtube.com", true},
+		{"notgithub.com", false}, {"myarchive.org", false}, {"gedmatch.com", false}, {"", false},
+	} {
+		t.Run(tc.domain, func(t *testing.T) {
+			assert.Equal(t, tc.want, isExcludedOwnedHost(tc.domain))
+		})
+	}
+}
+
+func TestCompanyNameVariants(t *testing.T) {
+	assert.Equal(t, []string{"ROCKWELL AUTOMATION Inc.", "ROCKWELL AUTOMATION", "Rockwell Automation"}, companyNameVariants("  ROCKWELL  AUTOMATION Inc.  "))
+	assert.Equal(t, []string{"COMPAGNIE FINANCIÈRE LAZARD FRÈRES", "Compagnie Financière Lazard Frères"}, companyNameVariants("COMPAGNIE FINANCIÈRE LAZARD FRÈRES"))
+}
+
+func TestSelectCompany(t *testing.T) {
+	documents := map[string]entityDocument{
+		"Q1": {
+			ID:      "Q1",
+			Aliases: map[string][]entityLabel{"en": {{Value: "Acme Holdings"}}},
+			Claims:  map[string][]entityStatement{wdPropertyOfficialWebsite: {stmtStr(t, "https://acme.example", "normal")}},
+		},
+		"Q2": {ID: "Q2", Labels: map[string]entityLabel{"en": {Value: "Acme Holdings"}}},
+	}
+	variants := []string{"Acme Holdings"}
+	assert.Equal(t, companyResolution{id: "Q1", matchKind: wikidataMatchAlias}, selectCompany(documents, variants, "acme.example"))
+	assert.Equal(t, companyResolution{id: "Q2", matchKind: wikidataMatchLabel}, selectCompany(documents, variants, ""))
+}
+
+func TestClassifyClaim(t *testing.T) {
+	for _, tc := range []struct {
 		name     string
 		claim    datedClaim
 		expected claimState
 	}{
-		{
-			name:     "open ended",
-			claim:    datedClaim{},
-			expected: claimOpenEnded,
-		},
-		{
-			name:     "active until future end",
-			claim:    datedClaim{end: time.Date(2027, time.January, 1, 0, 0, 0, 0, time.UTC)},
-			expected: claimActive,
-		},
-		{
-			name:     "future start",
-			claim:    datedClaim{start: time.Date(2027, time.January, 1, 0, 0, 0, 0, time.UTC)},
-			expected: claimFuture,
-		},
-		{
-			name:     "past end",
-			claim:    datedClaim{end: time.Date(2020, time.January, 1, 0, 0, 0, 0, time.UTC)},
-			expected: claimEnded,
-		},
-		{
-			name:     "deprecated",
-			claim:    datedClaim{rank: "http://wikiba.se/ontology#DeprecatedRank"},
-			expected: claimDeprecated,
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			assert.Equal(t, test.expected, classifyClaim(test.claim, wikidataTestNow))
-		})
+		{"open ended", datedClaim{}, claimOpenEnded},
+		{"active until future end", datedClaim{end: time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)}, claimActive},
+		{"future start", datedClaim{start: time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)}, claimFuture},
+		{"past end", datedClaim{end: time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)}, claimEnded},
+		{"unknown end", datedClaim{endedUnknown: true}, claimEnded},
+		{"deprecated", datedClaim{rank: "http://wikiba.se/ontology#DeprecatedRank"}, claimDeprecated},
+	} {
+		t.Run(tc.name, func(t *testing.T) { assert.Equal(t, tc.expected, classifyClaim(tc.claim, wikidataTestNow)) })
 	}
 }
 
 func TestParseWikidataTime(t *testing.T) {
-	assert.Equal(t,
-		time.Date(2018, time.August, 1, 0, 0, 0, 0, time.UTC),
-		parseWikidataTime("+2018-08-00T00:00:00Z"),
-	)
+	assert.Equal(t, time.Date(2018, time.August, 1, 0, 0, 0, 0, time.UTC), parseWikidataTime("+2018-08-00T00:00:00Z"))
 	assert.True(t, parseWikidataTime("unknown").IsZero())
 }
 
 func TestExtractDomainFromURL(t *testing.T) {
-	tests := []struct {
-		name     string
-		url      string
-		expected string
+	for _, tc := range []struct {
+		name, url, expected string
 	}{
-		{name: "normalizes host", url: "https://WWW.Example.COM:443/path", expected: "example.com"},
-		{name: "accepts GEDmatch with uppercase www and trailing slash", url: "https://WWW.GEDmatch.com/", expected: "gedmatch.com"},
-		{name: "accepts plain https domain", url: "https://acme.example", expected: "acme.example"},
-		{name: "accepts http scheme", url: "http://sub.acme.example/path", expected: "sub.acme.example"},
-		{name: "accepts punycode domain", url: "https://xn--nxasmq6b.com", expected: "xn--nxasmq6b.com"},
-		{name: "accepts punycode TLD", url: "https://example.xn--p1ai", expected: "example.xn--p1ai"},
-		{name: "strips trailing root dot", url: "https://acme.example./", expected: "acme.example"},
-		{name: "rejects bare text", url: "example.com", expected: ""},
-		{name: "rejects localhost", url: "https://localhost", expected: ""},
-		{name: "rejects ftp scheme", url: "ftp://files.acme.example", expected: ""},
-		{name: "rejects mailto scheme", url: "mailto:info@acme.example", expected: ""},
-		{name: "rejects javascript scheme", url: "javascript:alert(1)", expected: ""},
-		{name: "rejects IPv4 literal", url: "http://127.0.0.1", expected: ""},
-		{name: "rejects hex-encoded IPv4 literal", url: "http://0x7f.0x0.0x0.0x1", expected: ""},
-		{name: "rejects IPv6 literal", url: "https://[::1]", expected: ""},
-		{name: "rejects non-ASCII hostname", url: "https://φ.google.com/", expected: ""},
-		{name: "rejects empty label", url: "https://foo..bar.com", expected: ""},
-		{name: "rejects numeric-only TLD", url: "https://foo.123", expected: ""},
-		{name: "rejects single-letter TLD", url: "https://foo.a", expected: ""},
-		{name: "rejects alphanumeric non-punycode TLD", url: "https://foo.1a", expected: ""},
-		{name: "rejects hyphenated non-punycode TLD", url: "https://foo.a-b", expected: ""},
-		{name: "rejects empty punycode TLD prefix", url: "https://foo.xn--", expected: ""},
-		{name: "rejects leading hyphen label", url: "https://-bad.example.com", expected: ""},
-		{name: "rejects trailing hyphen label", url: "https://bad-.example.com", expected: ""},
-		{name: "rejects overlong label", url: "https://" + strings.Repeat("a", 64) + ".com", expected: ""},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			assert.Equal(t, test.expected, extractDomainFromURL(test.url))
-		})
+		{"normalizes host", "https://WWW.Example.COM:443/path", "example.com"},
+		{"GEDmatch www slash", "https://WWW.GEDmatch.com/", "gedmatch.com"},
+		{"plain https", "https://acme.example", "acme.example"},
+		{"http scheme", "http://sub.acme.example/path", "sub.acme.example"},
+		{"punycode host", "https://xn--nxasmq6b.com", "xn--nxasmq6b.com"},
+		{"punycode TLD", "https://example.xn--p1ai", "example.xn--p1ai"},
+		{"Greek IDN label", "https://φ.google.com/", "xn--7xa.google.com"},
+		{"Unicode IDN host", "https://münchen.example/", "xn--mnchen-3ya.example"},
+		{"Unicode IDN TLD", "https://example.рф/", "example.xn--p1ai"},
+		{"strips trailing dot", "https://acme.example./", "acme.example"},
+		{"rejects bare text", "example.com", ""},
+		{"rejects localhost", "https://localhost", ""},
+		{"rejects ftp", "ftp://files.acme.example", ""},
+		{"rejects mailto", "mailto:info@acme.example", ""},
+		{"rejects javascript", "javascript:alert(1)", ""},
+		{"rejects IPv4", "http://127.0.0.1", ""},
+		{"rejects hex IPv4", "http://0x7f.0x0.0x0.0x1", ""},
+		{"rejects IPv6", "https://[::1]", ""},
+		{"rejects empty label", "https://foo..bar.com", ""},
+		{"rejects numeric TLD", "https://foo.123", ""},
+		{"rejects single-letter TLD", "https://foo.a", ""},
+		{"rejects alphanumeric TLD", "https://foo.1a", ""},
+		{"rejects hyphenated TLD", "https://foo.a-b", ""},
+		{"rejects empty punycode TLD", "https://foo.xn--", ""},
+		{"rejects leading hyphen", "https://-bad.example.com", ""},
+		{"rejects trailing hyphen", "https://bad-.example.com", ""},
+		{"rejects 64-byte label", "https://" + strings.Repeat("a", 64) + ".com", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) { assert.Equal(t, tc.expected, extractDomainFromURL(tc.url)) })
 	}
 }
