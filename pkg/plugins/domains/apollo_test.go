@@ -1253,6 +1253,7 @@ func TestNormalizeApolloDomain(t *testing.T) {
 		{"https://münchen.de", "xn--mnchen-3ya.de"},
 		{"https://mu\u0308nchen.de", "xn--mnchen-3ya.de"},
 		{"https://xn--mnchen-3ya.de", "xn--mnchen-3ya.de"},
+		{"acme.github.io", "acme.github.io"},
 		// www. stripping and subdomain preservation
 		{"https://www.acme.com/about", "acme.com"},
 		{"www.acme.com", "acme.com"},
@@ -1267,6 +1268,11 @@ func TestNormalizeApolloDomain(t *testing.T) {
 		{"https://www.co.uk", "www.co.uk"},
 		{"www.co.uk", "www.co.uk"},
 		{"https://www.公司.cn", "www.xn--55qx5d.cn"},
+		// Rejects bare public suffixes (ICANN, IDN, private PSL)
+		{"co.uk", ""},
+		{"https://com.au/about", ""},
+		{"https://公司.cn", ""},
+		{"github.io", ""},
 		// Rejects IPs, malformed URLs, non-HTTP(S) schemes, userinfo, numeric TLDs, wildcards, invalid labels
 		{"192.168.1.1", ""},
 		{"http://192.168.1.1:8080", ""},

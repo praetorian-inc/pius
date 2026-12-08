@@ -635,7 +635,8 @@ func parseApolloHost(raw string) (string, bool) {
 }
 
 // isPlausibleApolloHost rejects IPs, single-label names, trailing empty labels,
-// and all-numeric TLDs on an already IDNA-validated ASCII hostname.
+// all-numeric TLDs, and bare public suffixes (e.g. "co.uk") on an already
+// IDNA-validated ASCII hostname.
 func isPlausibleApolloHost(host string) bool {
 	if !isDomainName(host) {
 		return false
@@ -644,7 +645,11 @@ func isPlausibleApolloHost(host string) bool {
 	if idx <= 0 {
 		return false
 	}
-	return strings.ContainsFunc(host[idx+1:], func(r rune) bool {
+	if !strings.ContainsFunc(host[idx+1:], func(r rune) bool {
 		return r >= 'a' && r <= 'z'
-	})
+	}) {
+		return false
+	}
+	_, err := publicsuffix.EffectiveTLDPlusOne(host)
+	return err == nil
 }
