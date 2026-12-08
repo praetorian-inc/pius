@@ -558,10 +558,12 @@ func (p *GLEIFPlugin) reportingExceptionReason(ctx context.Context, record leiRe
 		{record.Relationships.DirectParent, "direct-parent-reporting-exception"},
 		{record.Relationships.UltimateParent, "ultimate-parent-reporting-exception"},
 	}
+	filed := false
 	for _, check := range checks {
 		if check.entry.Links["reporting-exception"] == "" {
 			continue
 		}
+		filed = true
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
@@ -588,6 +590,9 @@ func (p *GLEIFPlugin) reportingExceptionReason(ctx context.Context, record leiRe
 		if resp.Data.Attributes.Reason != "" {
 			return resp.Data.Attributes.Reason, nil
 		}
+	}
+	if filed {
+		return "filed, reason unavailable", nil
 	}
 	return "", nil
 }
