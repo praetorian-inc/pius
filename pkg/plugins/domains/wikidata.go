@@ -128,11 +128,17 @@ func (p *WikidataPlugin) Run(ctx context.Context, input plugins.Input) ([]plugin
 
 	evidence, err := p.collectEvidence(ctx, target.id)
 	if err != nil {
-		slog.Warn("wikidata: evidence collection failed", "org", orgName, "error", err)
+		slog.Debug("wikidata: evidence collection failed", "org", orgName, "error", err)
 		return nil, fmt.Errorf("wikidata: collect evidence for %q (%s): %w", orgName, target.id, err)
 	}
 
 	findings := p.buildFindings(orgName, target, evidence)
+	if evidence.partial && len(findings) == 0 {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("wikidata: partial discovery for %q (%s) produced no findings: %w", orgName, target.id, ctx.Err())
+		}
+		return nil, fmt.Errorf("wikidata: partial discovery for %q (%s) produced no findings", orgName, target.id)
+	}
 	if apiCache != nil && !evidence.partial {
 		apiCache.Set(cacheKey, findings)
 	}

@@ -25,6 +25,7 @@ type wikidataTestResponses struct {
 	relationships []map[string]any
 	discovery     map[string][]map[string]any
 	failSPARQL    map[string]int
+	onSPARQL      func(property string)
 	failSearch    int
 	failEntities  map[string]int
 	claims        []map[string]any
@@ -107,6 +108,9 @@ func newWikidataPluginWithRecorder(t *testing.T, responses wikidataTestResponses
 		}
 
 		property := sparqlDiscoveryProperty(request.URL.Query().Get("query"))
+		if responses.onSPARQL != nil {
+			responses.onSPARQL(property)
+		}
 		if status := responses.failSPARQL[property]; status != 0 {
 			w.WriteHeader(status)
 			return
@@ -710,11 +714,27 @@ func TestWikidataPlugin_Run_PropagatesUpstreamErrorsAndReturnsNilOnNoMatch(t *te
 		"labels|claims": http.StatusBadRequest,
 	}
 
+	withPartialZeroDiscovered := wikidataTestResponses{
+		companies:  []map[string]any{companyResult("Q1", wikidataMatchLabel, "https://acme.example")},
+		discovery:  map[string][]map[string]any{},
+		failSPARQL: map[string]int{wdPropertyOwner: http.StatusBadRequest},
+	}
+
+	withPartialSuppressedFindings := basicWikidataResponses()
+	withPartialSuppressedFindings.relationships = nil
+	withPartialSuppressedFindings.discovery = map[string][]map[string]any{
+		wdPropertySubsidiary: {discoveryResult("Q2")},
+	}
+	withPartialSuppressedFindings.failSPARQL = map[string]int{
+		wdPropertyOwner: http.StatusBadRequest,
+	}
+	withPartialSuppressedFindings.claims[0]["end"] = wikidataLiteral("2020-01-01T00:00:00Z")
+
 	tests := []struct {
-		name               string
-		responses          wikidataTestResponses
-		wantErrContains    string
-		wantFailedEntityPr string
+		name            string
+		responses       wikidataTestResponses
+		wantErrContains string
+		wantEntityProps string
 	}{
 		{
 			name:            "wbsearchentities HTTP error propagates",
@@ -722,16 +742,27 @@ func TestWikidataPlugin_Run_PropagatesUpstreamErrorsAndReturnsNilOnNoMatch(t *te
 			wantErrContains: "unexpected status: 400",
 		},
 		{
-			name:               "wbgetentities resolveCompany HTTP error propagates",
-			responses:          withResolveEntitiesError,
-			wantErrContains:    "unexpected status: 400",
-			wantFailedEntityPr: "labels|aliases|claims",
+			name:            "wbgetentities resolveCompany HTTP error propagates",
+			responses:       withResolveEntitiesError,
+			wantErrContains: "unexpected status: 400",
+			wantEntityProps: "labels|aliases|claims",
 		},
 		{
-			name:               "wbgetentities collectEvidence HTTP error propagates",
-			responses:          withEvidenceEntitiesError,
-			wantErrContains:    "unexpected status: 400",
-			wantFailedEntityPr: "labels|claims",
+			name:            "wbgetentities collectEvidence HTTP error propagates",
+			responses:       withEvidenceEntitiesError,
+			wantErrContains: "unexpected status: 400",
+			wantEntityProps: "labels|claims",
+		},
+		{
+			name:            "partial SPARQL failure with zero discovered entities returns error",
+			responses:       withPartialZeroDiscovered,
+			wantErrContains: "partial discovery",
+		},
+		{
+			name:            "partial SPARQL failure with suppressed findings returns error",
+			responses:       withPartialSuppressedFindings,
+			wantErrContains: "partial discovery",
+			wantEntityProps: "labels|claims",
 		},
 		{
 			name:      "empty wbsearchentities returns nil without error",
@@ -750,11 +781,45 @@ func TestWikidataPlugin_Run_PropagatesUpstreamErrorsAndReturnsNilOnNoMatch(t *te
 				require.NoError(t, err)
 				assert.GreaterOrEqual(t, recorder.requestCount(), 1)
 			}
-			if tc.wantFailedEntityPr != "" {
-				assert.NotEmpty(t, recorder.batchesForProps(tc.wantFailedEntityPr))
+			if tc.wantEntityProps != "" {
+				assert.NotEmpty(t, recorder.batchesForProps(tc.wantEntityProps))
 			}
 		})
 	}
+
+	t.Run("canceled context error unwraps via errors.Is", func(t *testing.T) {
+		plugin, _ := newWikidataPlugin(t, basicWikidataResponses())
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		findings, err := plugin.Run(ctx, plugins.Input{OrgName: "Acme Holdings"})
+		assert.Nil(t, findings)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, context.Canceled)
+	})
+
+	t.Run("partial discovery with canceled context wraps context.Canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		responses := wikidataTestResponses{
+			companies:  []map[string]any{companyResult("Q1", wikidataMatchLabel, "https://acme.example")},
+			discovery:  map[string][]map[string]any{},
+			failSPARQL: map[string]int{wdPropertyOwner: http.StatusBadRequest},
+			onSPARQL: func(property string) {
+				if property == wdPropertyOwner {
+					cancel()
+				}
+			},
+		}
+		plugin, _ := newWikidataPlugin(t, responses)
+
+		findings, err := plugin.Run(ctx, plugins.Input{OrgName: "Acme Holdings"})
+		assert.Nil(t, findings)
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "partial discovery")
+		assert.ErrorIs(t, err, context.Canceled)
+	})
 }
 
 func TestWikidataPlugin_Run_BatchesEntityFetchesAt25(t *testing.T) {
