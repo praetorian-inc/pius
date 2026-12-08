@@ -21,6 +21,7 @@ flowchart LR
 3. **Fetch the evidence.** The plugin retrieves complete statements for the target and candidates, including ranks, date qualifiers, and references.
 4. **Evaluate locally.** Deprecated and future relationships are not emitted. Ended relationships are retained at low confidence for review. Claims are also checked for a different current parent (`P749`) or owner (`P127`).
 5. **Extract domains.** A candidate must have a current official website (`P856`). The URL is reduced to its hostname and duplicate domains are resolved deterministically.
+6. **Emit subsidiary names.** Every subsidiary with an `active` or `open_ended` relationship is also emitted as an `organization-name` preseed, with or without a website. It is scored on the relationship alone (at most 55, so it always needs review) and deduplicated by case- and whitespace-insensitive name, keeping the highest score and then the lowest QID. Ended or conflicting relationships, unlabeled items, the target itself, and names equal to the organization or target label are not emitted.
 
 ## Corroboration and confidence
 

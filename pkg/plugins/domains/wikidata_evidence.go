@@ -2,6 +2,7 @@ package domains
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -313,12 +314,7 @@ func wikidataJustification(
 		entity.id,
 	)
 
-	if assessment.note != "" {
-		justification += " " + assessment.note
-	}
-	if assessment.reciprocal {
-		justification += " The relationship appears in both organizations' Wikidata records."
-	}
+	justification += relationshipContext(assessment)
 	if assessment.referenced && website.referenced {
 		justification += " Wikidata includes source references for both the relationship and website statements."
 	} else if assessment.referenced || website.referenced {
@@ -327,18 +323,97 @@ func wikidataJustification(
 	return justification
 }
 
+func wikidataPreseedJustification(
+	orgName string,
+	targetID string,
+	entity entityEvidence,
+	assessment relationshipAssessment,
+) string {
+	justification := fmt.Sprintf(
+		"Wikidata lists %q as a subsidiary of %q (%s; Wikidata items %s and %s).",
+		entity.name,
+		orgName,
+		strings.Join(assessment.details, ", "),
+		targetID,
+		entity.id,
+	)
+	justification += relationshipContext(assessment)
+	if assessment.referenced {
+		justification += " Wikidata includes a source reference for the relationship."
+	}
+
+	return justification
+}
+
+func relationshipContext(assessment relationshipAssessment) string {
+	context := ""
+	if assessment.note != "" {
+		context += " " + assessment.note
+	}
+	if assessment.reciprocal {
+		context += " The relationship appears in both organizations' Wikidata records."
+	}
+
+	return context
+}
+
 func betterWikidataFinding(candidate, current plugins.Finding) bool {
 	candidateScore := plugins.TotalConfidence(candidate)
 	currentScore := plugins.TotalConfidence(current)
 	if candidateScore != currentScore {
 		return candidateScore > currentScore
 	}
-	return wikidataFindingID(candidate) < wikidataFindingID(current)
+
+	candidateID, currentID := wikidataFindingID(candidate), wikidataFindingID(current)
+	if len(candidateID) != len(currentID) {
+		return len(candidateID) < len(currentID)
+	}
+
+	return candidateID < currentID
 }
 
 func wikidataFindingID(finding plugins.Finding) string {
 	id, _ := finding.Data["wikidata_id"].(string)
 	return id
+}
+
+// Case-insensitive, whitespace-normalized identity for a company name.
+func companyNameKey(name string) string {
+	return strings.ToLower(strings.Join(strings.Fields(name), " "))
+}
+
+func isPreseedCandidate(
+	entity entityEvidence,
+	targetID string,
+	assessment relationshipAssessment,
+	selfNames []string,
+) bool {
+	if assessment.status != "active" && assessment.status != "open_ended" {
+		return false
+	}
+	// entityName falls back to the QID when no en/mul label resolved.
+	if entity.id == targetID || entity.name == entity.id {
+		return false
+	}
+
+	key := companyNameKey(entity.name)
+	return key != "" && !slices.Contains(selfNames, key)
+}
+
+func keepBestFinding(best map[string]plugins.Finding, key string, finding plugins.Finding) {
+	current, exists := best[key]
+	if !exists || betterWikidataFinding(finding, current) {
+		best[key] = finding
+	}
+}
+
+func sortedFindings(best map[string]plugins.Finding) []plugins.Finding {
+	findings := make([]plugins.Finding, 0, len(best))
+	for _, key := range slices.Sorted(maps.Keys(best)) {
+		findings = append(findings, best[key])
+	}
+
+	return findings
 }
 
 func quotedList(values []string) string {

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
-	"slices"
 	"strings"
 	"time"
 
@@ -80,7 +79,7 @@ func NewWikidataPlugin(httpClient *http.Client) *WikidataPlugin {
 func (p *WikidataPlugin) Name() string { return "wikidata" }
 
 func (p *WikidataPlugin) Description() string {
-	return "Wikidata: discovers reviewable subsidiary websites from dated corporate relationship claims"
+	return "Wikidata: discovers reviewable subsidiary names and websites from dated corporate relationship claims"
 }
 
 func (p *WikidataPlugin) Category() string { return "domain" }
@@ -144,7 +143,11 @@ func (p *WikidataPlugin) resolveCompany(
 	if err != nil {
 		return companyResolution{}, err
 	}
-	return selectCompany(documents, variants, knownDomain), nil
+
+	resolution := selectCompany(documents, variants, knownDomain)
+	resolution.name = entityName(documents[resolution.id], "")
+
+	return resolution, nil
 }
 
 func (p *WikidataPlugin) collectEvidence(
@@ -185,6 +188,13 @@ func (p *WikidataPlugin) buildFindings(
 	entities []entityEvidence,
 ) []plugins.Finding {
 	bestByDomain := make(map[string]plugins.Finding)
+	bestByName := make(map[string]plugins.Finding)
+	selfNames := []string{
+		companyNameKey(orgName),
+		companyNameKey(canonicalCompanyName(orgName)),
+		companyNameKey(target.name),
+	}
+
 	for _, entity := range entities {
 		assessment := assessRelationship(entity, target.id, p.currentTime())
 		if !assessment.hasRelationship {
@@ -193,24 +203,18 @@ func (p *WikidataPlugin) buildFindings(
 
 		for _, website := range bestWebsitesByDomain(entity.websites, p.currentTime()) {
 			finding := p.newFinding(orgName, target, entity, assessment, website)
-			current, exists := bestByDomain[finding.Value]
-			if !exists || betterWikidataFinding(finding, current) {
-				bestByDomain[finding.Value] = finding
-			}
+			keepBestFinding(bestByDomain, finding.Value, finding)
 		}
+
+		if !isPreseedCandidate(entity, target.id, assessment, selfNames) {
+			continue
+		}
+
+		preseed := p.newPreseedFinding(orgName, target, entity, assessment)
+		keepBestFinding(bestByName, companyNameKey(preseed.Value), preseed)
 	}
 
-	domains := make([]string, 0, len(bestByDomain))
-	for domain := range bestByDomain {
-		domains = append(domains, domain)
-	}
-	slices.Sort(domains)
-
-	findings := make([]plugins.Finding, 0, len(domains))
-	for _, domain := range domains {
-		findings = append(findings, bestByDomain[domain])
-	}
-	return findings
+	return append(sortedFindings(bestByDomain), sortedFindings(bestByName)...)
 }
 
 func (p *WikidataPlugin) newFinding(
@@ -220,21 +224,15 @@ func (p *WikidataPlugin) newFinding(
 	assessment relationshipAssessment,
 	website websiteClaim,
 ) plugins.Finding {
+	data := p.relationshipData(orgName, target, entity, assessment)
+	data["subsidiary"] = entity.name
+	data["website"] = website.url
+
 	finding := plugins.Finding{
 		Type:   plugins.FindingDomain,
 		Value:  website.domain,
 		Source: p.Name(),
-		Data: map[string]any{
-			"method":                  "wikidata",
-			"org":                     orgName,
-			"target_wikidata_id":      target.id,
-			"target_match":            target.matchKind,
-			"subsidiary":              entity.name,
-			"wikidata_id":             entity.id,
-			"website":                 website.url,
-			"relationship_properties": assessment.details,
-			"relationship_status":     assessment.status,
-		},
+		Data:   data,
 	}
 
 	score := assessment.score
@@ -246,6 +244,46 @@ func (p *WikidataPlugin) newFinding(
 		score,
 		wikidataJustification(orgName, target.id, entity, assessment, website),
 	)
+	return finding
+}
+
+func (p *WikidataPlugin) relationshipData(
+	orgName string,
+	target companyResolution,
+	entity entityEvidence,
+	assessment relationshipAssessment,
+) map[string]any {
+	return map[string]any{
+		"method":                  "wikidata",
+		"org":                     orgName,
+		"target_wikidata_id":      target.id,
+		"target_match":            target.matchKind,
+		"wikidata_id":             entity.id,
+		"relationship_properties": assessment.details,
+		"relationship_status":     assessment.status,
+	}
+}
+
+func (p *WikidataPlugin) newPreseedFinding(
+	orgName string,
+	target companyResolution,
+	entity entityEvidence,
+	assessment relationshipAssessment,
+) plugins.Finding {
+	name := strings.Join(strings.Fields(entity.name), " ")
+
+	data := p.relationshipData(orgName, target, entity, assessment)
+	data["preseed_type"] = "organization-name"
+	data["preseed_title"] = name
+
+	finding := plugins.Finding{
+		Type:   plugins.FindingPreseed,
+		Value:  name,
+		Source: p.Name(),
+		Data:   data,
+	}
+	plugins.AddConfidence(&finding, assessment.score, wikidataPreseedJustification(orgName, target.id, entity, assessment))
+
 	return finding
 }
 
@@ -323,6 +361,7 @@ type companyCandidate struct {
 type companyResolution struct {
 	id        string
 	matchKind string
+	name      string
 }
 
 type discoveryBinding struct {

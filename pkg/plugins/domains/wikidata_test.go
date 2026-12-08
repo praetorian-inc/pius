@@ -426,7 +426,7 @@ func TestWikidataPlugin_Run_EmitsPlainLanguageEvidence(t *testing.T) {
 
 	findings, err := plugin.Run(context.Background(), plugins.Input{OrgName: "ACME HOLDINGS INC"})
 	require.NoError(t, err)
-	require.Len(t, findings, 1)
+	require.Len(t, findings, 2)
 
 	finding := findings[0]
 	assert.Equal(t, plugins.FindingDomain, finding.Type)
@@ -457,7 +457,7 @@ func TestWikidataPlugin_Run_ScoresReciprocalReferencedEvidence(t *testing.T) {
 	plugin, _ := newWikidataPlugin(t, responses)
 	findings, err := plugin.Run(context.Background(), plugins.Input{OrgName: "Acme Holdings"})
 	require.NoError(t, err)
-	require.Len(t, findings, 1)
+	require.Len(t, findings, 2)
 
 	assert.Equal(t, wikidataMaxScore, plugins.TotalConfidence(findings[0]))
 	justification := findings[0].Confidences[0].Justification
@@ -465,6 +465,12 @@ func TestWikidataPlugin_Run_ScoresReciprocalReferencedEvidence(t *testing.T) {
 	assert.Contains(t, justification, fmt.Sprintf("parent organization (%s)", wdPropertyParent))
 	assert.Contains(t, justification, "both organizations' Wikidata records")
 	assert.Contains(t, justification, "source references for both")
+
+	preseed := findings[1]
+	assert.Equal(t, plugins.FindingPreseed, preseed.Type)
+	assert.Equal(t, wikidataBaseScore+wikidataReferenceScore+wikidataReciprocalScore, plugins.TotalConfidence(preseed))
+	assert.Contains(t, preseed.Confidences[0].Justification, "source reference for the relationship")
+	assert.NotContains(t, preseed.Confidences[0].Justification, "website")
 }
 
 func TestWikidataPlugin_Run_ScoresOtherCurrentParentAtZero(t *testing.T) {
@@ -478,6 +484,7 @@ func TestWikidataPlugin_Run_ScoresOtherCurrentParentAtZero(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, findings, 1)
 
+	assert.Equal(t, plugins.FindingDomain, findings[0].Type)
 	assert.Equal(t, wikidataOtherOwnerScore, plugins.TotalConfidence(findings[0]))
 	assert.Equal(t, "conflicting", findings[0].Data["relationship_status"])
 	justification := findings[0].Confidences[0].Justification
@@ -522,7 +529,7 @@ func TestWikidataPlugin_Run_AllowsDatedReacquisition(t *testing.T) {
 	plugin, _ := newWikidataPlugin(t, responses)
 	findings, err := plugin.Run(context.Background(), plugins.Input{OrgName: "Acme Holdings"})
 	require.NoError(t, err)
-	require.Len(t, findings, 1)
+	require.Len(t, findings, 2)
 
 	assert.Equal(t, wikidataBaseScore+wikidataReferenceScore, plugins.TotalConfidence(findings[0]))
 	assert.Equal(t, "open_ended", findings[0].Data["relationship_status"])
@@ -544,6 +551,7 @@ func TestWikidataPlugin_Run_ScoresHistoricalRelationshipsAtTen(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, findings, 1)
 
+	assert.Equal(t, plugins.FindingDomain, findings[0].Type)
 	assert.Equal(t, wikidataEndedScore, plugins.TotalConfidence(findings[0]))
 	assert.Equal(t, "ended", findings[0].Data["relationship_status"])
 	assert.Contains(t, findings[0].Confidences[0].Justification, "records this relationship as ended on January 2020")
@@ -572,7 +580,8 @@ func TestWikidataPlugin_Run_SuppressesEndedWebsites(t *testing.T) {
 	plugin, _ := newWikidataPlugin(t, responses)
 	findings, err := plugin.Run(context.Background(), plugins.Input{OrgName: "Acme Holdings"})
 	require.NoError(t, err)
-	assert.Empty(t, findings)
+	require.Len(t, findings, 1)
+	assert.Equal(t, plugins.FindingPreseed, findings[0].Type)
 }
 
 func TestWikidataPlugin_Run_RejectsAmbiguousCompany(t *testing.T) {
@@ -600,7 +609,7 @@ func TestWikidataPlugin_Run_UsesKnownDomainToResolveAmbiguity(t *testing.T) {
 		Domain:  "acme.example",
 	})
 	require.NoError(t, err)
-	require.Len(t, findings, 1)
+	require.Len(t, findings, 2)
 	assert.Equal(t, "Q1", findings[0].Data["target_wikidata_id"])
 }
 
@@ -613,8 +622,8 @@ func TestWikidataPlugin_Run_CachesCompleteResults(t *testing.T) {
 	second, err := plugin.Run(context.Background(), input)
 	require.NoError(t, err)
 
-	require.Len(t, first, 1)
-	require.Len(t, second, 1)
+	require.Len(t, first, 2)
+	require.Len(t, second, 2)
 	assert.Equal(t, first[0].Value, second[0].Value)
 	assert.Equal(t, first[0].Confidences, second[0].Confidences)
 	assert.Equal(t, first[0].Data["wikidata_id"], second[0].Data["wikidata_id"])
@@ -636,10 +645,92 @@ func TestWikidataPlugin_Run_DeduplicatesDomainUsingStrongestEvidence(t *testing.
 	plugin, _ := newWikidataPlugin(t, responses)
 	findings, err := plugin.Run(context.Background(), plugins.Input{OrgName: "Acme Holdings"})
 	require.NoError(t, err)
-	require.Len(t, findings, 1)
+	require.Len(t, findings, 3)
 
 	assert.Equal(t, "Q3", findings[0].Data["wikidata_id"])
 	assert.Equal(t, wikidataMaxScore, plugins.TotalConfidence(findings[0]))
+}
+
+func TestWikidataPlugin_Run_EmitsPreseedWithoutWebsite(t *testing.T) {
+	responses := basicWikidataResponses()
+	responses.claims = []map[string]any{subsidiaryResult("Q2", "S1", "", "", false)}
+
+	plugin, _ := newWikidataPlugin(t, responses)
+	findings, err := plugin.Run(context.Background(), plugins.Input{OrgName: "ACME HOLDINGS INC"})
+	require.NoError(t, err)
+	require.Len(t, findings, 1)
+
+	finding := findings[0]
+	assert.Equal(t, plugins.FindingPreseed, finding.Type)
+	assert.Equal(t, "Acme Widgets", finding.Value)
+	assert.Equal(t, "organization-name", finding.Data["preseed_type"])
+	assert.Equal(t, "Acme Widgets", finding.Data["preseed_title"])
+	assert.Equal(t, wikidataBaseScore, plugins.TotalConfidence(finding))
+	assert.True(t, plugins.NeedsReview(finding))
+	require.Len(t, finding.Confidences, 1)
+	assert.Equal(t,
+		`Wikidata lists "Acme Widgets" as a subsidiary of "ACME HOLDINGS INC" (subsidiary (P355); Wikidata items Q1 and Q2). Wikidata does not provide an end date for the relationship.`,
+		finding.Confidences[0].Justification)
+}
+
+func TestWikidataPlugin_Run_DeduplicatesPreseedsByName(t *testing.T) {
+	responses := basicWikidataResponses()
+	responses.relationships = append(responses.relationships,
+		relationshipResult("Q10", "Acme Widgets", "S10", wdPropertySubsidiary, "", "", true),
+	)
+	responses.claims = []map[string]any{
+		subsidiaryResult("Q2", "S1", "", "", false),
+		subsidiaryResult("Q10", "S10", "", "", true),
+	}
+
+	plugin, _ := newWikidataPlugin(t, responses)
+	findings, err := plugin.Run(context.Background(), plugins.Input{OrgName: "Acme Holdings"})
+	require.NoError(t, err)
+	require.Len(t, findings, 1)
+	assert.Equal(t, "Q10", findings[0].Data["wikidata_id"])
+}
+
+func TestIsPreseedCandidate(t *testing.T) {
+	orgName := "ACME HOLDINGS INC"
+	selfNames := []string{
+		companyNameKey(orgName),
+		companyNameKey(canonicalCompanyName(orgName)),
+		companyNameKey("Acme Holdings"),
+	}
+	openEnded := relationshipAssessment{status: "open_ended"}
+
+	tests := []struct {
+		name       string
+		entity     entityEvidence
+		assessment relationshipAssessment
+		expected   bool
+	}{
+		{"labeled open ended", entityEvidence{id: "Q2", name: "Acme Widgets"}, openEnded, true},
+		{"active", entityEvidence{id: "Q2", name: "Acme Widgets"}, relationshipAssessment{status: "active"}, true},
+		{"ended", entityEvidence{id: "Q2", name: "Acme Widgets"}, relationshipAssessment{status: "ended"}, false},
+		{"conflicting", entityEvidence{id: "Q2", name: "Acme Widgets"}, relationshipAssessment{status: "conflicting"}, false},
+		{"target itself", entityEvidence{id: "Q1", name: "Acme Widgets"}, openEnded, false},
+		{"unlabeled", entityEvidence{id: "Q2", name: "Q2"}, openEnded, false},
+		{"target label", entityEvidence{id: "Q2", name: "acme  holdings"}, openEnded, false},
+		{"org name", entityEvidence{id: "Q2", name: " ACME HOLDINGS INC "}, openEnded, false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, test.expected, isPreseedCandidate(test.entity, "Q1", test.assessment, selfNames))
+		})
+	}
+}
+
+func TestBetterWikidataFinding_PrefersLowestQIDOnTie(t *testing.T) {
+	newTiedFinding := func(id string) plugins.Finding {
+		finding := plugins.Finding{Data: map[string]any{"wikidata_id": id}}
+		plugins.AddConfidence(&finding, wikidataBaseScore, "tie")
+		return finding
+	}
+	q9, q10 := newTiedFinding("Q9"), newTiedFinding("Q10")
+
+	assert.True(t, betterWikidataFinding(q9, q10))
+	assert.False(t, betterWikidataFinding(q10, q9))
 }
 
 func TestCompanyNameVariants(t *testing.T) {
