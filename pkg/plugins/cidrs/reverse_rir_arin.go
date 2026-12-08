@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"unicode"
 
 	"github.com/praetorian-inc/pius/pkg/plugins"
 )
@@ -63,10 +64,15 @@ func (p *ReverseRIRPlugin) queryArinEntity(
 	entity arinEntityType,
 	org string,
 ) []plugins.Finding {
+	pattern := arinNamePattern(org)
+	if pattern == "" {
+		return nil
+	}
+
 	apiURL := fmt.Sprintf(
 		"https://whois.arin.net/rest/%s;name=%s",
 		entity.collection,
-		arinNamePattern(org),
+		pattern,
 	)
 
 	body, err := p.client.GetWithHeaders(ctx, apiURL, map[string]string{
@@ -92,10 +98,27 @@ func (p *ReverseRIRPlugin) queryArinEntity(
 	return findings
 }
 
+const arinBoundaryPunctuation = ".,;:()[]\""
+
 func arinNamePattern(value string) string {
-	tokens := strings.Fields(value)
-	for i, token := range tokens {
-		tokens[i] = url.PathEscape(token)
+	rawTokens := strings.FieldsFunc(value, func(r rune) bool {
+		return unicode.IsSpace(r) || r == ','
+	})
+
+	tokens := make([]string, 0, len(rawTokens))
+	hasAlnum := false
+	for _, raw := range rawTokens {
+		token := strings.Trim(raw, arinBoundaryPunctuation)
+		if token == "" {
+			continue
+		}
+		hasAlnum = hasAlnum || strings.ContainsFunc(token, func(r rune) bool {
+			return unicode.IsLetter(r) || unicode.IsDigit(r)
+		})
+		tokens = append(tokens, url.PathEscape(token))
+	}
+	if len(tokens) == 0 || !hasAlnum {
+		return ""
 	}
 	return "*" + strings.Join(tokens, "*") + "*"
 }
