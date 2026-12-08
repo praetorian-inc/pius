@@ -10,10 +10,71 @@ import (
 	"github.com/praetorian-inc/pius/pkg/plugins"
 )
 
+var excludedOwnedInstanceTypes = map[string]bool{
+	"Q14296":    true, // top-level domain
+	"Q29469":    true, // generic top-level domain
+	"Q253623":   true, // patent
+	"Q43305660": true, // United States patent
+	"Q11315":    true, // shopping center
+	"Q19860854": true, // destroyed building or structure
+	"Q41176":    true, // building
+	"Q1021645":  true, // office building
+	"Q1497364":  true, // building complex
+	"Q11755959": true, // multi-story urban building
+}
+
+var excludedOwnedHosts = map[string]bool{
+	"play.google.com":           true,
+	"apps.apple.com":            true,
+	"itunes.apple.com":          true,
+	"chromewebstore.google.com": true,
+	"addons.mozilla.org":        true,
+	"store.steampowered.com":    true,
+}
+
+var excludedOwnedRootDomains = map[string]bool{
+	"loc.gov":          true,
+	"pressdisplay.com": true,
+	"archive.org":      true,
+	"github.com":       true,
+	"gitlab.com":       true,
+	"youtube.com":      true,
+	"facebook.com":     true,
+	"twitter.com":      true,
+	"x.com":            true,
+	"instagram.com":    true,
+	"linkedin.com":     true,
+	"tiktok.com":       true,
+	"wikipedia.org":    true,
+	"wikidata.org":     true,
+	"wikimedia.org":    true,
+	"blogspot.com":     true,
+	"wordpress.com":    true,
+	"medium.com":       true,
+	"linktr.ee":        true,
+	"fandom.com":       true,
+}
+
+func verifiedDirectSubsidiaries(
+	entities []entityEvidence,
+	targetID string,
+	now time.Time,
+) map[string]bool {
+	verified := make(map[string]bool)
+	for _, entity := range entities {
+		assessment := assessRelationship(entity, targetID, now, nil)
+		if !assessment.ownedOnly && isEmittableAssessment(assessment) {
+			verified[entity.id] = true
+		}
+	}
+	return verified
+}
+
 func assessRelationship(
 	entity entityEvidence,
 	targetID string,
 	now time.Time,
+	verifiedSubsidiaries map[string]bool,
 ) relationshipAssessment {
 	usable := make([]relationshipClaim, 0, len(entity.relationships))
 	ended := make([]relationshipClaim, 0, len(entity.relationships))
@@ -26,19 +87,26 @@ func assessRelationship(
 		}
 	}
 	if len(usable) == 0 {
-		return assessEndedRelationship(entity, targetID, ended, now)
+		return assessEndedRelationship(entity, targetID, ended, now, verifiedSubsidiaries)
+	}
+
+	ownedOnly := !hasSubsidiaryRelationship(usable)
+	baseScore := wikidataBaseScore
+	if ownedOnly {
+		baseScore = wikidataOwnedBaseScore
 	}
 
 	assessment := relationshipAssessment{
-		score:           wikidataBaseScore,
+		score:           baseScore,
 		status:          relationshipClaimStatus(usable),
 		details:         relationshipDetails(usable),
 		referenced:      hasReferencedRelationship(usable),
 		reciprocal:      hasReciprocalRelationship(usable),
+		ownedOnly:       ownedOnly,
 		hasRelationship: true,
 	}
 
-	conflict := assessRelationshipConflict(entity, targetID, usable, ended, now)
+	conflict := assessRelationshipConflict(entity, targetID, usable, ended, now, verifiedSubsidiaries)
 	if len(conflict.details) > 0 {
 		assessment.score = wikidataEndedScore
 		if conflict.hasOtherAffiliation {
@@ -65,6 +133,7 @@ func assessEndedRelationship(
 	targetID string,
 	ended []relationshipClaim,
 	now time.Time,
+	verifiedSubsidiaries map[string]bool,
 ) relationshipAssessment {
 	if len(ended) == 0 {
 		return relationshipAssessment{}
@@ -77,9 +146,10 @@ func assessEndedRelationship(
 		note:            endedRelationshipDateNote(ended),
 		referenced:      hasReferencedRelationship(ended),
 		reciprocal:      hasReciprocalRelationship(ended),
+		ownedOnly:       !hasSubsidiaryRelationship(ended),
 		hasRelationship: true,
 	}
-	conflict := assessRelationshipConflict(entity, targetID, nil, nil, now)
+	conflict := assessRelationshipConflict(entity, targetID, nil, nil, now, verifiedSubsidiaries)
 	if conflict.hasOtherAffiliation {
 		assessment.score = wikidataOtherOwnerScore
 		assessment.status = "conflicting"
@@ -91,9 +161,15 @@ func assessEndedRelationship(
 func endedRelationshipDateNote(claims []relationshipClaim) string {
 	latestEnd := time.Time{}
 	for _, claim := range claims {
+		if claim.endedUnknown {
+			return "Wikidata records this relationship as ended."
+		}
 		if claim.end.After(latestEnd) {
 			latestEnd = claim.end
 		}
+	}
+	if latestEnd.IsZero() {
+		return "Wikidata records this relationship as ended."
 	}
 	return fmt.Sprintf("Wikidata records this relationship as ended on %s.", formatWikidataDate(latestEnd))
 }
@@ -109,11 +185,14 @@ const (
 )
 
 func classifyClaim(claim datedClaim, now time.Time) claimState {
-	if claim.rank == "deprecated" || strings.HasSuffix(claim.rank, "DeprecatedRank") {
+	if isDeprecatedRank(claim.rank) {
 		return claimDeprecated
 	}
 	if !claim.start.IsZero() && claim.start.After(now) {
 		return claimFuture
+	}
+	if claim.endedUnknown {
+		return claimEnded
 	}
 	if claim.end.IsZero() {
 		return claimOpenEnded
@@ -135,6 +214,7 @@ func assessRelationshipConflict(
 	usable []relationshipClaim,
 	ended []relationshipClaim,
 	now time.Time,
+	verifiedSubsidiaries map[string]bool,
 ) relationshipConflict {
 	var conflict relationshipConflict
 	if endedRelationshipConflicts(usable, ended) {
@@ -146,13 +226,20 @@ func assessRelationshipConflict(
 		targetID,
 		wdPropertyParent,
 		now,
+		verifiedSubsidiaries,
 	)
 	if len(otherParents) > 0 {
 		conflict.hasOtherAffiliation = true
 		conflict.details = append(conflict.details,
 			fmt.Sprintf("Wikidata also lists %s as a parent organization.", quotedList(otherParents)))
 	}
-	otherOwners := currentAffiliationNames(entity.affiliations, targetID, wdPropertyOwner, now)
+	otherOwners := currentAffiliationNames(
+		entity.affiliations,
+		targetID,
+		wdPropertyOwner,
+		now,
+		verifiedSubsidiaries,
+	)
 	if len(otherOwners) > 0 {
 		conflict.hasOtherAffiliation = true
 		conflict.details = append(conflict.details,
@@ -171,9 +258,15 @@ func endedRelationshipConflicts(usable, ended []relationshipClaim) bool {
 
 	latestEnd := time.Time{}
 	for _, claim := range ended {
+		if claim.endedUnknown {
+			return true
+		}
 		if claim.end.After(latestEnd) {
 			latestEnd = claim.end
 		}
+	}
+	if latestEnd.IsZero() {
+		return true
 	}
 	for _, claim := range usable {
 		if !claim.start.IsZero() && claim.start.After(latestEnd) {
@@ -188,12 +281,14 @@ func currentAffiliationNames(
 	targetID string,
 	property string,
 	now time.Time,
+	verifiedSubsidiaries map[string]bool,
 ) []string {
 	names := []string{}
 	for _, affiliation := range affiliations {
 		if affiliation.property != property ||
 			affiliation.entityID == "" ||
-			affiliation.entityID == targetID {
+			affiliation.entityID == targetID ||
+			verifiedSubsidiaries[affiliation.entityID] {
 			continue
 		}
 		state := classifyClaim(affiliation.datedClaim, now)
@@ -214,10 +309,84 @@ func relationshipDetails(claims []relationshipClaim) []string {
 			details = append(details, fmt.Sprintf("subsidiary (%s)", wdPropertySubsidiary))
 		case wdPropertyParent:
 			details = append(details, fmt.Sprintf("parent organization (%s)", wdPropertyParent))
+		case wdPropertyOwner:
+			details = append(details, fmt.Sprintf("owned by (%s)", wdPropertyOwner))
 		}
 	}
 	slices.Sort(details)
 	return strutil.Unique(details)
+}
+
+func hasSubsidiaryRelationship(claims []relationshipClaim) bool {
+	return slices.ContainsFunc(claims, func(claim relationshipClaim) bool {
+		return claim.property == wdPropertySubsidiary || claim.property == wdPropertyParent
+	})
+}
+
+func isEmittableAssessment(assessment relationshipAssessment) bool {
+	if !assessment.hasRelationship {
+		return false
+	}
+	if assessment.status != "active" && assessment.status != "open_ended" {
+		return false
+	}
+	return assessment.score >= plugins.ConfidenceLow
+}
+
+func shouldSuppressOwnedEntity(entity entityEvidence, now time.Time) bool {
+	return hasExcludedOwnedInstanceType(entity.instanceTypes) ||
+		hasDisallowedOwnershipProportion(entity, now)
+}
+
+func hasExcludedOwnedInstanceType(instanceTypes []string) bool {
+	return slices.ContainsFunc(instanceTypes, func(instanceType string) bool {
+		return excludedOwnedInstanceTypes[instanceType]
+	})
+}
+
+func hasDisallowedOwnershipProportion(entity entityEvidence, now time.Time) bool {
+	for _, claim := range entity.relationships {
+		if claim.property != wdPropertyOwner {
+			continue
+		}
+		state := classifyClaim(claim.datedClaim, now)
+		if state != claimOpenEnded && state != claimActive {
+			continue
+		}
+		if claim.proportion.present &&
+			(!claim.proportion.valid || claim.proportion.ratio < wikidataMinOwnershipProportion) {
+			return true
+		}
+	}
+	return false
+}
+
+func shouldSkipOwnedWebsite(domain string, targetRootDomains map[string]struct{}) bool {
+	if _, sameTarget := targetRootDomains[registeredRootDomain(domain)]; sameTarget {
+		return true
+	}
+	return isExcludedOwnedHost(domain)
+}
+
+func isExcludedOwnedHost(domain string) bool {
+	domain = normalizeKnownDomain(domain)
+	if domain == "" {
+		return false
+	}
+	if excludedOwnedHosts[domain] {
+		return true
+	}
+	for candidate := domain; candidate != ""; {
+		if excludedOwnedRootDomains[candidate] {
+			return true
+		}
+		_, rest, found := strings.Cut(candidate, ".")
+		if !found {
+			break
+		}
+		candidate = rest
+	}
+	return false
 }
 
 func hasReferencedRelationship(claims []relationshipClaim) bool {
@@ -303,8 +472,12 @@ func wikidataJustification(
 	website websiteClaim,
 ) string {
 	details := strings.Join(assessment.details, ", ")
+	format := "Wikidata lists %q as a subsidiary of %q and lists %q as its official website (%s; Wikidata items %s and %s)."
+	if assessment.ownedOnly {
+		format = "Wikidata lists %q as owned by %q and lists %q as its official website (%s; Wikidata items %s and %s)."
+	}
 	justification := fmt.Sprintf(
-		"Wikidata lists %q as a subsidiary of %q and lists %q as its official website (%s; Wikidata items %s and %s).",
+		format,
 		entity.name,
 		orgName,
 		website.url,
@@ -328,12 +501,22 @@ func wikidataJustification(
 }
 
 func betterWikidataFinding(candidate, current plugins.Finding) bool {
+	candidateSubsidiary := isSubsidiaryFinding(candidate)
+	currentSubsidiary := isSubsidiaryFinding(current)
+	if candidateSubsidiary != currentSubsidiary {
+		return candidateSubsidiary
+	}
 	candidateScore := plugins.TotalConfidence(candidate)
 	currentScore := plugins.TotalConfidence(current)
 	if candidateScore != currentScore {
 		return candidateScore > currentScore
 	}
 	return wikidataFindingID(candidate) < wikidataFindingID(current)
+}
+
+func isSubsidiaryFinding(finding plugins.Finding) bool {
+	relationshipType, _ := finding.Data["relationship_type"].(string)
+	return relationshipType == "subsidiary"
 }
 
 func wikidataFindingID(finding plugins.Finding) string {
