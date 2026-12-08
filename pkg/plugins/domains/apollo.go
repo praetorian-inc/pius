@@ -627,15 +627,8 @@ func normalizeApolloDomain(raw string) string {
 }
 
 func parseApolloHost(raw string) (string, bool) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return "", false
-	}
-	if !strings.Contains(raw, "://") {
-		raw = "https://" + raw
-	}
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil {
+	u, _, err := parseHostURL(raw)
+	if err != nil || u == nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil {
 		return "", false
 	}
 	return u.Hostname(), true

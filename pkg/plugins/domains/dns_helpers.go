@@ -63,19 +63,31 @@ func canonicalizeDomain(domain string) (string, error) {
 	return strings.ToLower(ascii), nil
 }
 
-// stripScheme removes URL scheme and path, returning just the host.
-// "https://blog.example.com/path" → "blog.example.com"
-func stripScheme(raw string) string {
+// parseHostURL trims raw, defaults scheme-less inputs to "https://", and parses
+// the resulting URL. Empty or whitespace-only inputs return (nil, "", nil).
+// The normalized input string is returned alongside any parse error so callers
+// can preserve legacy fallback behavior.
+func parseHostURL(raw string) (*url.URL, string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return ""
+		return nil, "", nil
 	}
 	if !strings.Contains(raw, "://") {
 		raw = "https://" + raw
 	}
 	u, err := url.Parse(raw)
+	return u, raw, err
+}
+
+// stripScheme removes URL scheme and path, returning just the host.
+// "https://blog.example.com/path" → "blog.example.com"
+func stripScheme(raw string) string {
+	u, normalized, err := parseHostURL(raw)
 	if err != nil {
-		return raw
+		return normalized
+	}
+	if u == nil {
+		return ""
 	}
 	host := strings.ToLower(u.Hostname())
 	return strings.TrimSuffix(host, ".")

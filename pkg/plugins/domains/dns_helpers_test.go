@@ -86,6 +86,9 @@ func TestStripScheme(t *testing.T) {
 		{"https://dev_blog.acme.com/posts", "dev_blog.acme.com"},
 		{"dev_api.example.com", "dev_api.example.com"},
 		{"1.2.3.4:8443", "1.2.3.4"},
+		// Preserves legacy url.Parse error fallback behavior:
+		{"http://[::1", "http://[::1"},
+		{"[::1", "https://[::1"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.input, func(t *testing.T) {

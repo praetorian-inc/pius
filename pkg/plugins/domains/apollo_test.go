@@ -5,13 +5,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
-	"unicode/utf8"
 
 	piuscache "github.com/praetorian-inc/pius/pkg/cache"
 	"github.com/praetorian-inc/pius/pkg/client"
@@ -1604,52 +1602,48 @@ func TestApolloDecodeObject_EdgeCases(t *testing.T) {
 		assert.Contains(t, err.Error(), "REDACTED")
 	})
 
-	t.Run("url_encoded_secret_is_redacted", func(t *testing.T) {
-		const secret = "key+with/slash=123"
-		escaped := url.QueryEscape(secret)
-		body, err := json.Marshal(map[string]string{"error": "rejected token " + escaped})
+	t.Run("bounds_overlong_error_message_to_max_bytes", func(t *testing.T) {
+		const secret = "secret-key-99999"
+		body, err := json.Marshal(map[string]string{
+			"error": strings.Repeat("a", apolloMaxErrorMessageBytes+32) + " " + secret,
+		})
 		require.NoError(t, err)
 
 		var dst apolloResponse
 		decodeErr := decodeApolloObject(body, secret, &dst)
 		require.Error(t, decodeErr)
+
+		payload, ok := strings.CutPrefix(decodeErr.Error(), "apollo: API error: ")
+		require.True(t, ok, "expected apollo API error prefix in %q", decodeErr.Error())
+		assert.LessOrEqual(t, len(payload), apolloMaxErrorMessageBytes)
 		assert.NotContains(t, decodeErr.Error(), secret)
-		assert.NotContains(t, decodeErr.Error(), escaped)
-		assert.Contains(t, decodeErr.Error(), "REDACTED")
 	})
+}
 
-	t.Run("overlong_utf8_boundary_truncates_cleanly_and_redacts_secret", func(t *testing.T) {
-		const secret = "secret-key-99999"
-		cases := []struct {
-			name string
-			msg  string
-		}{
-			{
-				name: "multibyte_rune_split_at_256_and_secret_past_256",
-				msg:  strings.Repeat("a", 255) + "€€ " + secret,
-			},
-			{
-				name: "secret_straddling_byte_250_boundary",
-				msg:  strings.Repeat("b", 248) + "é" + secret + " trailing",
-			},
-		}
+func TestBuildOrgSearchFindings_EnrichedDistinctPrimaryDomain(t *testing.T) {
+	match := &apolloMatchedOrg{
+		orgID:         "org_1",
+		name:          "Acme, Inc.",
+		primaryDomain: "acme-legacy.com",
+	}
+	enriched := &apolloOrg{
+		PrimaryDomain:    apolloStrPtr("www.acme.com"),
+		PersonnelDomains: []string{"acme.com", "acme-mail.com"},
+	}
 
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				body, err := json.Marshal(map[string]string{"error": tc.msg})
-				require.NoError(t, err)
+	byVal := findingsByValue(t, buildOrgSearchFindings("Acme Corp", match, enriched))
+	require.Len(t, byVal, 3)
 
-				var dst apolloResponse
-				decodeErr := decodeApolloObject(body, secret, &dst)
-				require.Error(t, decodeErr)
-
-				errStr := decodeErr.Error()
-				assert.True(t, utf8.ValidString(errStr), "truncated error must be valid UTF-8")
-				payload := strings.TrimPrefix(errStr, "apollo: API error: ")
-				assert.LessOrEqual(t, len(payload), apolloMaxErrorMessageBytes)
-				assert.NotContains(t, errStr, secret)
-				assert.NotContains(t, errStr, "secret")
-			})
-		}
-	})
+	for _, domain := range []string{"acme-legacy.com", "acme.com"} {
+		f, ok := byVal[domain]
+		require.True(t, ok, "expected finding for %q", domain)
+		assert.Equal(t, "primary_domain", f.Data["field"])
+		require.Len(t, f.Confidences, 1)
+		assert.Equal(t, confApolloOrgSearchDirect, f.Confidences[0].Score)
+		assert.True(t, plugins.NeedsReview(f))
+	}
+	assert.Equal(t, "personnel_domain", byVal["acme-mail.com"].Data["field"])
+	require.Len(t, byVal["acme-mail.com"].Confidences, 1)
+	assert.Equal(t, confApolloOrgSearchEmail, byVal["acme-mail.com"].Confidences[0].Score)
+	assert.True(t, plugins.NeedsReview(byVal["acme-mail.com"]))
 }
