@@ -161,6 +161,9 @@ func assessEndedRelationship(
 func endedRelationshipDateNote(claims []relationshipClaim) string {
 	latestEnd := time.Time{}
 	for _, claim := range claims {
+		if claim.endedUnknown {
+			return "Wikidata records this relationship as ended."
+		}
 		if claim.end.After(latestEnd) {
 			latestEnd = claim.end
 		}

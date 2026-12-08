@@ -1059,6 +1059,35 @@ func TestUnknownEndDateQualifiers(t *testing.T) {
 	assert.Empty(t, testWikidataPlugin().buildFindings("Acme", companyResolution{id: "Q1"}, wikidataEvidence{
 		entities: buildEntityEvidence("Q1", []string{"Q2"}, docs),
 	}))
+
+	timeSnak := func(raw string) entitySnak {
+		return entitySnak{SnakType: "value", DataValue: entityDataValue{Value: mustJSON(t, entityTimeValue{Time: raw})}}
+	}
+	past, future := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name         string
+		snaks        []entitySnak
+		wantEnd      time.Time
+		wantUnknown  bool
+		wantDateNote string
+	}{
+		{"future then past picks past", []entitySnak{timeSnak("+2027-01-01T00:00:00Z"), timeSnak("+2020-01-01T00:00:00Z")}, past, false, ""},
+		{"novalue then past picks past", []entitySnak{{SnakType: "novalue"}, timeSnak("+2020-01-01T00:00:00Z")}, past, false, ""},
+		{"malformed time sets endedUnknown", []entitySnak{{SnakType: "value", DataValue: entityDataValue{Value: json.RawMessage(`"bad"`)}}}, time.Time{}, true, ""},
+		{"future then somevalue sets endedUnknown", []entitySnak{timeSnak("+2027-01-01T00:00:00Z"), {SnakType: "somevalue"}}, future, true, "Wikidata records this relationship as ended."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := stmtID(t, "Q1", "normal")
+			s.Qualifiers[wdPropertyEndTime] = tc.snaks
+			claim := datedClaimFromStatement(s)
+			assert.Equal(t, tc.wantEnd, claim.end)
+			assert.Equal(t, tc.wantUnknown, claim.endedUnknown)
+			assert.Equal(t, claimEnded, classifyClaim(claim, wikidataTestNow))
+			if tc.wantDateNote != "" {
+				assert.Equal(t, tc.wantDateNote, endedRelationshipDateNote([]relationshipClaim{{datedClaim: claim, property: wdPropertyOwner}}))
+			}
+		})
+	}
 }
 
 func TestStatementQualifierProportion(t *testing.T) {
@@ -1134,6 +1163,16 @@ func TestSelectCompany(t *testing.T) {
 	variants := []string{"Acme Holdings"}
 	assert.Equal(t, companyResolution{id: "Q1", matchKind: wikidataMatchAlias}, selectCompany(documents, variants, "acme.example"))
 	assert.Equal(t, companyResolution{id: "Q2", matchKind: wikidataMatchLabel}, selectCompany(documents, variants, ""))
+
+	idnDocs := map[string]entityDocument{
+		"Q3": {ID: "Q3", Labels: map[string]entityLabel{"en": {Value: "München Holdings"}}, Claims: map[string][]entityStatement{wdPropertyOfficialWebsite: {stmtStr(t, "https://münchen.example/", "normal")}}},
+		"Q4": {ID: "Q4", Labels: map[string]entityLabel{"en": {Value: "München Holdings"}}},
+	}
+	assert.Equal(t, companyResolution{}, selectCompany(idnDocs, []string{"München Holdings"}, ""))
+	assert.Equal(t, companyResolution{id: "Q3", matchKind: wikidataMatchLabel}, selectCompany(idnDocs, []string{"München Holdings"}, "münchen.example"))
+	assert.Equal(t, companyResolution{id: "Q3", matchKind: wikidataMatchLabel}, selectCompany(idnDocs, []string{"München Holdings"}, "www.münchen.example"))
+	assert.False(t, websiteMatchesDomain("not-a-url", "www."))
+	assert.False(t, websiteMatchesDomain("not-a-url", "   "))
 }
 
 func TestClassifyClaim(t *testing.T) {

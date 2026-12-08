@@ -184,13 +184,20 @@ func companyNamesMatch(values, variants []string) bool {
 }
 
 func websiteMatchesDomain(rawURL, knownDomain string) bool {
-	return knownDomain != "" && extractDomainFromURL(rawURL) == normalizeKnownDomain(knownDomain)
+	known := normalizeKnownDomain(knownDomain)
+	return known != "" && extractDomainFromURL(rawURL) == known
 }
 
 func normalizeKnownDomain(domain string) string {
-	domain = strings.ToLower(strings.TrimSpace(domain))
-	domain = strings.TrimPrefix(domain, "www.")
-	return strings.TrimSuffix(domain, ".")
+	domain = strings.TrimSpace(domain)
+	if len(domain) >= len("www.") && strings.EqualFold(domain[:len("www.")], "www.") {
+		domain = domain[len("www."):]
+	}
+	ascii, err := canonicalizeDomain(domain)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSuffix(ascii, ".")
 }
 
 func (p *WikidataPlugin) discoverEntityIDs(
@@ -458,20 +465,46 @@ func websiteClaimsFromDocument(document entityDocument) []websiteClaim {
 }
 
 func datedClaimFromStatement(statement entityStatement) datedClaim {
+	end, endedUnknown := statementEndTime(statement)
 	return datedClaim{
 		statement:    statement.ID,
 		rank:         statement.Rank,
 		start:        statementQualifierTime(statement, wdPropertyStartTime),
-		end:          statementQualifierTime(statement, wdPropertyEndTime),
-		endedUnknown: statementHasUnknownQualifier(statement, wdPropertyEndTime),
+		end:          end,
+		endedUnknown: endedUnknown,
 		referenced:   hasSourceReference(statement.References),
 	}
 }
 
-func statementHasUnknownQualifier(statement entityStatement, property string) bool {
-	return slices.ContainsFunc(statement.Qualifiers[property], func(snak entitySnak) bool {
-		return snak.SnakType == "somevalue"
-	})
+func statementEndTime(statement entityStatement) (time.Time, bool) {
+	var end time.Time
+	endedUnknown := false
+	for _, snak := range statement.Qualifiers[wdPropertyEndTime] {
+		switch snak.SnakType {
+		case "novalue":
+			continue
+		case "", "value":
+			// parse below
+		default:
+			endedUnknown = true
+			continue
+		}
+
+		var value entityTimeValue
+		if err := json.Unmarshal(snak.DataValue.Value, &value); err != nil {
+			endedUnknown = true
+			continue
+		}
+		parsed := parseWikidataTime(value.Time)
+		if parsed.IsZero() {
+			endedUnknown = true
+			continue
+		}
+		if end.IsZero() || parsed.Before(end) {
+			end = parsed
+		}
+	}
+	return end, endedUnknown
 }
 
 func hasSourceReference(references []entityReference) bool {

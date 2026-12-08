@@ -45,7 +45,7 @@ Dates come from start time (`P580`) and end time (`P582`). A missing end date me
 
 ## Accepted residual risks
 
-Wikidata is crowdsourced and frequently omits end dates (`P582`) or ownership proportions (`P1107`) on historical acquisitions and minority/institutional stakes. A stale or minority `P127` claim with no `P582` and no `P1107` can still surface as a `P127`-only lead; these findings are bounded to `35–45` confidence (`NeedsReview: true`) so downstream analysts and corroborators verify ownership before treating the domain as in scope.
+Wikidata is crowdsourced and frequently omits end dates (`P582`) or ownership proportions (`P1107`) on historical acquisitions and minority/institutional stakes. A stale or minority `P127` claim with no `P582` and no `P1107` can still surface as a `P127`-only lead; these findings are bounded to `35–45` confidence (`NeedsReview: true`), which gates review in Guard (`Pending` assets) and in the Pius CLI's default `--mode passive`. In Pius CLI `--mode all`, `pkg/runner/run.go` still passes all scored findings `>= ConfidenceLow` (**35**) (including `P749`, `P127`, `github-org`, and reverse-WHOIS leads) into Phase 3 active plugins such as `dns-permutation`.
 
 ## Endpoints
 
