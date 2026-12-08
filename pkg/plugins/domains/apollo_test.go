@@ -734,6 +734,121 @@ func TestApolloPlugin_Run_UsesCacheOnSecondCall(t *testing.T) {
 	})
 }
 
+func TestApolloPlugin_Run_IgnoresLegacyUnversionedCacheEntry(t *testing.T) {
+	legacyHighConf := plugins.Finding{
+		Type:   plugins.FindingDomain,
+		Value:  "acme.com",
+		Source: "apollo",
+		Data:   map[string]any{"org": "Acme Corp", "field": "primary_domain"},
+	}
+	plugins.AddConfidence(&legacyHighConf, 70, "legacy base-branch org-name enrichment")
+	require.False(t, plugins.NeedsReview(legacyHighConf), "precondition: legacy score 70 bypasses review")
+
+	legacyUnstrippedWWW := plugins.Finding{
+		Type:   plugins.FindingDomain,
+		Value:  "www.acme.com",
+		Source: "apollo",
+		Data:   map[string]any{"org": "Acme Corp", "field": "primary_domain"},
+	}
+	plugins.AddConfidence(&legacyUnstrippedWWW, 85, "legacy base-branch domain enrichment")
+
+	cases := []struct {
+		name            string
+		legacyKey       string
+		legacyFindings  []plugins.Finding
+		input           plugins.Input
+		wantSearchCalls int32
+		wantEnrichCalls int32
+		wantScores      map[string]int
+		wantNeedsReview bool
+		wantAbsent      []string
+	}{
+		{
+			name:            "legacy_org_name_high_confidence_ignored",
+			legacyKey:       strings.ToLower("Acme Corp|"),
+			legacyFindings:  []plugins.Finding{legacyHighConf},
+			input:           plugins.Input{OrgName: "Acme Corp"},
+			wantSearchCalls: 1,
+			wantEnrichCalls: 1,
+			wantScores:      map[string]int{"acme.com": 55, "acme-mail.com": 45},
+			wantNeedsReview: true,
+		},
+		{
+			name:            "legacy_org_name_nil_ignored",
+			legacyKey:       strings.ToLower("Acme Corp|"),
+			legacyFindings:  nil,
+			input:           plugins.Input{OrgName: "Acme Corp"},
+			wantSearchCalls: 1,
+			wantEnrichCalls: 1,
+			wantScores:      map[string]int{"acme.com": 55, "acme-mail.com": 45},
+			wantNeedsReview: true,
+		},
+		{
+			name:            "legacy_domain_anchored_unstripped_www_ignored",
+			legacyKey:       strings.ToLower("Acme Corp|acme.com"),
+			legacyFindings:  []plugins.Finding{legacyUnstrippedWWW},
+			input:           plugins.Input{OrgName: "Acme Corp", Domain: "acme.com"},
+			wantSearchCalls: 0,
+			wantEnrichCalls: 1,
+			wantScores:      map[string]int{"acme.com": 85, "acme-mail.com": 85},
+			wantNeedsReview: false,
+			wantAbsent:      []string{"www.acme.com"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("APOLLO_API_KEY", "test-key")
+
+			var searchCalls atomic.Int32
+			var enrichCalls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/api/v1/mixed_companies/search":
+					searchCalls.Add(1)
+					_, _ = w.Write([]byte(`{"organizations":[{"id":"org_1","name":"Acme Corp","primary_domain":"acme.com"}]}`))
+				case "/api/v1/organizations/enrich":
+					enrichCalls.Add(1)
+					_, _ = w.Write([]byte(`{"organization":{"primary_domain":"www.acme.com","personnel_domains":["acme-mail.com"]}}`))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			p := newNoRetryTestPlugin(t, srv.URL)
+			p.apiCache.Set(tc.legacyKey, tc.legacyFindings)
+			var seeded []plugins.Finding
+			require.True(t, p.apiCache.Get(tc.legacyKey, &seeded), "precondition: legacy cache entry must exist on disk")
+
+			findings, err := p.Run(context.Background(), tc.input)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantSearchCalls, searchCalls.Load())
+			assert.Equal(t, tc.wantEnrichCalls, enrichCalls.Load())
+
+			byVal := findingsByValue(t, findings)
+			require.Len(t, byVal, len(tc.wantScores))
+			for domain, wantScore := range tc.wantScores {
+				f, ok := byVal[domain]
+				require.True(t, ok, "expected finding for %q", domain)
+				require.Len(t, f.Confidences, 1)
+				assert.Equal(t, wantScore, f.Confidences[0].Score, "score for %q", domain)
+				assert.Equal(t, tc.wantNeedsReview, plugins.NeedsReview(f), "NeedsReview for %q", domain)
+			}
+			for _, absent := range tc.wantAbsent {
+				assert.NotContains(t, byVal, absent)
+			}
+
+			findings2, err := p.Run(context.Background(), tc.input)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantSearchCalls, searchCalls.Load(), "second call must hit v2 cache")
+			assert.Equal(t, tc.wantEnrichCalls, enrichCalls.Load(), "second call must hit v2 cache")
+			assert.Equal(t, findings, findings2)
+		})
+	}
+}
+
 func TestApolloPlugin_Run_EmptyResponseNoFindings(t *testing.T) {
 	t.Run("org_name", func(t *testing.T) {
 		t.Setenv("APOLLO_API_KEY", "test-key")
@@ -760,6 +875,12 @@ func TestApolloPlugin_Run_EmptyResponseNoFindings(t *testing.T) {
 		require.NoError(t, err)
 		assert.Nil(t, findings)
 		assert.Equal(t, int32(1), searchCalls.Load())
+		assert.Equal(t, int32(0), enrichCalls.Load())
+
+		findings2, err := p.Run(context.Background(), plugins.Input{OrgName: "Unknown Corp"})
+		require.NoError(t, err)
+		assert.Nil(t, findings2)
+		assert.Equal(t, int32(1), searchCalls.Load(), "second call must hit negative cache")
 		assert.Equal(t, int32(0), enrichCalls.Load())
 	})
 
@@ -979,6 +1100,12 @@ func TestApolloPlugin_Run_OrgNameAmbiguousTieReturnsNoFindings(t *testing.T) {
 	assert.Nil(t, findings)
 	assert.Equal(t, int32(1), searchCalls.Load())
 	assert.Equal(t, int32(0), enrichCalls.Load())
+
+	findings2, err := p.Run(context.Background(), plugins.Input{OrgName: "Acme Corp"})
+	require.NoError(t, err)
+	assert.Nil(t, findings2)
+	assert.Equal(t, int32(1), searchCalls.Load(), "second call must hit negative cache")
+	assert.Equal(t, int32(0), enrichCalls.Load())
 }
 
 func TestApolloPlugin_Run_OrgNameAllSuffixSkipsAPI(t *testing.T) {
@@ -1125,12 +1252,15 @@ func TestNormalizeApolloDomain(t *testing.T) {
 		{"acme-corp.com", "acme-corp.com"},
 		{"https://blog.acme.io:8443/posts?x=1", "blog.acme.io"},
 		{"https://acme.com/foo@bar", "acme.com"},
-		{"https://münchen.de", "münchen.de"},
+		{"https://münchen.de", "xn--mnchen-3ya.de"},
+		{"https://mu\u0308nchen.de", "xn--mnchen-3ya.de"},
+		{"https://xn--mnchen-3ya.de", "xn--mnchen-3ya.de"},
 		// www. stripping and subdomain preservation
 		{"https://www.acme.com/about", "acme.com"},
 		{"www.acme.com", "acme.com"},
 		{"WWW.ACME.COM/path", "acme.com"},
 		{"www.acme.co.uk", "acme.co.uk"},
+		{"https://www.münchen.de/about", "xn--mnchen-3ya.de"},
 		{"https://www.blog.acme.io", "blog.acme.io"},
 		{"https://blog.acme.io/posts", "blog.acme.io"},
 		// Public-suffix www. preserved
@@ -1138,6 +1268,7 @@ func TestNormalizeApolloDomain(t *testing.T) {
 		{"www.com", "www.com"},
 		{"https://www.co.uk", "www.co.uk"},
 		{"www.co.uk", "www.co.uk"},
+		{"https://www.公司.cn", "www.xn--55qx5d.cn"},
 		// Rejects IPs, malformed URLs, non-HTTP(S) schemes, userinfo, numeric TLDs, wildcards, invalid labels
 		{"192.168.1.1", ""},
 		{"http://192.168.1.1:8080", ""},
@@ -1150,9 +1281,13 @@ func TestNormalizeApolloDomain(t *testing.T) {
 		{"*.acme.com", ""},
 		{"acme..com", ""},
 		{".acme.com", ""},
+		{"https://acme.com..", ""},
 		{"-acme.com", ""},
 		{"acme-.com", ""},
 		{"foo_bar.com", ""},
+		{"https://xn--example-.com", ""},
+		{"https://" + strings.Repeat("a", 64) + ".com", ""},
+		{"https://" + strings.Repeat("a", 56) + "ü.de", ""}, // 58 UTF-8 bytes <= 63, but 64 Punycode ASCII bytes > 63
 		{"http://[::1", ""},
 		{"ftp://acme.com", ""},
 		{"mailto:a@acme.com", ""},
@@ -1234,6 +1369,22 @@ func TestSelectUniqueApolloOrg(t *testing.T) {
 		require.True(t, ok)
 		require.NotNil(t, match)
 		assert.Equal(t, "acme.com", match.primaryDomain)
+	})
+
+	t.Run("collapses_punycode_and_unicode_same_domain", func(t *testing.T) {
+		resp := &apolloSearchResponse{
+			Organizations: []apolloSearchOrg{
+				{ID: "org_1", Name: "Acme Corp", PrimaryDomain: apolloStrPtr("xn--mnchen-3ya.de")},
+			},
+			Accounts: []apolloSearchOrg{
+				{ID: "acct_9", OrganizationID: "", Name: "Acme, Inc.", Domain: apolloStrPtr("https://münchen.de")},
+			},
+		}
+
+		match, ok := selectUniqueApolloOrg("Acme Corp", resp)
+		require.True(t, ok)
+		require.NotNil(t, match)
+		assert.Equal(t, "xn--mnchen-3ya.de", match.primaryDomain)
 	})
 
 	t.Run("collapses_same_org_id_with_missing_account_domain", func(t *testing.T) {

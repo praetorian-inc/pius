@@ -12,17 +12,16 @@ import (
 	"os"
 	"slices"
 	"strings"
-	"unicode"
 
 	"github.com/praetorian-inc/pius/pkg/cache"
 	"github.com/praetorian-inc/pius/pkg/client"
 	"github.com/praetorian-inc/pius/pkg/plugins"
-	"github.com/praetorian-inc/pius/pkg/whois"
 	"golang.org/x/net/publicsuffix"
 )
 
 const (
 	apolloDefaultBaseURL       = "https://api.apollo.io"
+	apolloCacheVersion         = "v2"
 	apolloSearchPerPage        = 10
 	confApolloDomainEnrich     = 85
 	confApolloOrgSearchDirect  = 55
@@ -80,7 +79,7 @@ func (p *ApolloPlugin) Run(ctx context.Context, input plugins.Input) ([]plugins.
 		return nil, nil
 	}
 
-	cacheKey := strings.ToLower(orgName + "|" + domain)
+	cacheKey := strings.ToLower(apolloCacheVersion + "|" + orgName + "|" + domain)
 	c := p.getCache()
 	if c != nil {
 		var cached []plugins.Finding
@@ -606,24 +605,17 @@ func parseApolloErrorField(raw json.RawMessage) string {
 
 // ── Hostname extraction and normalization ─────────────────────────────────────
 
-// normalizeApolloDomain extracts a normalized, plausible non-IP hostname from
-// an Apollo URL or domain field, stripping a leading "www." prefix when the
-// remainder is still a registrable domain.
+// normalizeApolloDomain extracts a canonical ASCII (Punycode) multi-label,
+// non-IP hostname from an Apollo URL or domain field, stripping a leading
+// "www." prefix when the remainder is still a registrable domain.
 // "https://www.acme.com/about" → "acme.com", "https://www.com" → "www.com".
 func normalizeApolloDomain(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
+	rawHost, ok := parseApolloHost(raw)
+	if !ok {
 		return ""
 	}
-	if !strings.Contains(raw, "://") {
-		raw = "https://" + raw
-	}
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil {
-		return ""
-	}
-	host := normalizeDomain(u.Hostname())
-	if !isPlausibleApolloHost(host) {
+	host, err := canonicalizeDomain(rawHost)
+	if err != nil || !isPlausibleApolloHost(host) {
 		return ""
 	}
 	if trimmed, ok := strings.CutPrefix(host, "www."); ok {
@@ -634,48 +626,32 @@ func normalizeApolloDomain(raw string) string {
 	return host
 }
 
-// isPlausibleApolloHost verifies that host is a multi-label, non-IP, non-wildcard
-// DNS hostname with valid RFC 1035/1123 label syntax and a non-numeric TLD.
-// Uses isDomainName + whois.IsPlausibleDomain instead of the idna package
-// (pinned v0.52.0 is affected by GO-2026-5026 and idna.Lookup omits DNS length checks).
+func parseApolloHost(raw string) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", false
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "https://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil {
+		return "", false
+	}
+	return u.Hostname(), true
+}
+
+// isPlausibleApolloHost rejects IPs, single-label names, trailing empty labels,
+// and all-numeric TLDs on an already IDNA-validated ASCII hostname.
 func isPlausibleApolloHost(host string) bool {
-	if !isDomainName(host) || !whois.IsPlausibleDomain(host) {
+	if !isDomainName(host) {
 		return false
 	}
-	labels := strings.Split(host, ".")
-	if len(labels) < 2 {
+	idx := strings.LastIndexByte(host, '.')
+	if idx <= 0 {
 		return false
 	}
-	for _, label := range labels {
-		if !isPlausibleDNSLabel(label) {
-			return false
-		}
-	}
-	return strings.ContainsFunc(labels[len(labels)-1], isHostnameLetter)
-}
-
-func isPlausibleDNSLabel(label string) bool {
-	if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
-		return false
-	}
-	for _, r := range label {
-		if !isDNSLabelRune(r) {
-			return false
-		}
-	}
-	return true
-}
-
-func isDNSLabelRune(r rune) bool {
-	if r == '-' || (r >= '0' && r <= '9') {
-		return true
-	}
-	if isHostnameLetter(r) {
-		return true
-	}
-	return r >= 0x80 && unicode.IsDigit(r)
-}
-
-func isHostnameLetter(r rune) bool {
-	return (r >= 'a' && r <= 'z') || (r >= 0x80 && unicode.IsLetter(r))
+	return strings.ContainsFunc(host[idx+1:], func(r rune) bool {
+		return r >= 'a' && r <= 'z'
+	})
 }

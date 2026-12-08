@@ -14,6 +14,7 @@ import (
 
 	"github.com/miekg/dns"
 	"github.com/praetorian-inc/pius/pkg/plugins"
+	"golang.org/x/net/idna"
 	"golang.org/x/net/publicsuffix"
 )
 
@@ -43,6 +44,23 @@ func normalizeDomain(domain string) string {
 	domain = strings.TrimSuffix(domain, ".")
 	domain = strings.ToLower(domain)
 	return domain
+}
+
+var dnsIDNAProfile = idna.New(
+	idna.MapForLookup(),
+	idna.VerifyDNSLength(true),
+	idna.BidiRule(),
+)
+
+// canonicalizeDomain normalizes a hostname and converts it to lowercase ASCII
+// (Punycode) using UTS #46 lookup mapping with DNS length and bidi checks.
+func canonicalizeDomain(domain string) (string, error) {
+	domain = normalizeDomain(domain)
+	ascii, err := dnsIDNAProfile.ToASCII(domain)
+	if err != nil {
+		return "", err
+	}
+	return strings.ToLower(ascii), nil
 }
 
 // stripScheme removes URL scheme and path, returning just the host.
