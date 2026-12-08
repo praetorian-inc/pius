@@ -435,11 +435,13 @@ func TestApolloPlugin_Run_OrgNameSearch(t *testing.T) {
 	})
 
 	t.Run("all_suffix_query_skips_api", func(t *testing.T) {
-		p, m := newApolloMock(t, "test-key", nil, nil)
-		findings, err := p.Run(context.Background(), plugins.Input{OrgName: "Co., Ltd."})
-		require.NoError(t, err)
-		assert.Nil(t, findings)
-		assert.Equal(t, int32(0), m.searchCalls.Load()+m.enrichCalls.Load())
+		for _, orgName := range []string{"Co., Ltd.", "A/S"} {
+			p, m := newApolloMock(t, "test-key", nil, nil)
+			findings, err := p.Run(context.Background(), plugins.Input{OrgName: orgName})
+			require.NoError(t, err)
+			assert.Nil(t, findings)
+			assert.Equal(t, int32(0), m.searchCalls.Load()+m.enrichCalls.Load())
+		}
 	})
 }
 
@@ -659,6 +661,8 @@ func TestApolloSearchQuery(t *testing.T) {
 		{"Parse Biosciences Inc.", "Parse Biosciences"},
 		{"Verogen, Inc.", "Verogen"},
 		{"STAT-Dx Life S.L.", "STAT-Dx Life"},
+		{"QIAGEN AARHUS A/S", "QIAGEN AARHUS"},
+		{"Acme N/V", "Acme"},
 		{"Booking.com B.V.", "Booking.com"},
 		{"Acme GmbH & Co. KG", "Acme"},
 		{"Tiffany & Co.", "Tiffany"},
@@ -695,7 +699,7 @@ func TestApolloDomainLabelMatches(t *testing.T) {
 		{"bare_psl", "Genoox", "co.uk", false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, apolloDomainLabelMatches(gleifBrandTokens(tt.query), tt.domain))
+			assert.Equal(t, tt.want, apolloDomainLabelMatches(apolloBrandTokens(tt.query), tt.domain))
 		})
 	}
 }
@@ -706,6 +710,9 @@ func TestApolloOrgNameMatches(t *testing.T) {
 		want                   bool
 	}{
 		{"corp_vs_inc", "Acme Corp", "Acme, Inc.", true},
+		{"slash_suffix_query", "QIAGEN AARHUS A/S", "QIAGEN Aarhus", true},
+		{"slash_suffix_candidate", "Acme", "Acme A/S", true},
+		{"interior_slash_preserved", "Acme/Beta", "Acme", false},
 		{"unicode_apostrophe", "L'Oréal S.A.", "L’Oréal", true},
 		{"dotted_brand", "Booking.com B.V.", "BOOKING.COM LIMITED", true},
 		{"extra_word_rejected", "Acme", "Acme Consulting", false},
@@ -713,7 +720,7 @@ func TestApolloOrgNameMatches(t *testing.T) {
 		{"empty_query", "", "Acme", false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, apolloOrgNameMatches(gleifBrandTokens(tt.query), tt.candidate))
+			assert.Equal(t, tt.want, apolloOrgNameMatches(apolloBrandTokens(tt.query), tt.candidate))
 		})
 	}
 }
@@ -772,11 +779,14 @@ func TestSelectUniqueApolloOrg(t *testing.T) {
 			org("stub_ip", "Parse Biosciences, Inc.", "", "http://192.168.1.1", ""),
 		}, nil), true, nil, nil},
 		{"single_website_only_candidate", "Acme Corp", "", resp([]apolloSearchOrg{org("o1", "Acme Corp", "", "https://www.acme-only.com", "")}, nil), true, []string{"acme-only.com"}, nil},
-		{"rebrand_domain_label_merges_account_and_ignores_stub", "Genoox", "genoox.com", resp(
+		{"rebrand_domain_label_fallback_ignores_tier1_stub", "Genoox", "genoox.com", resp(
 			[]apolloSearchOrg{org("o1", "Franklin by QIAGEN", "genoox.com", "", ""), org("o2", "Genoox", "", "", "")},
-			[]apolloSearchOrg{acct("a1", "", "Genoox", "http://www.genoox.com", "", "https://blog.genoox.com")},
+			[]apolloSearchOrg{acct("a1", "", "Franklin by QIAGEN", "http://www.genoox.com", "", "https://blog.genoox.com")},
 		), true, nil, []string{"blog.genoox.com"}},
-		{"name_match_and_distinct_domain_label_tie_fails_closed", "Acme", "", resp([]apolloSearchOrg{org("o1", "Acme", "acme-world.com", "", ""), org("o2", "Acme Holding", "acme.com", "", "")}, nil), false, nil, nil},
+		{"tier1_exact_name_wins_over_tier2_domain_label_subsidiary", "Stericycle, Inc.", "stericycle.com", resp([]apolloSearchOrg{org("o1", "Stericycle", "stericycle.com", "", ""), org("o2", "Stericycle UK", "stericycle.co.uk", "", "")}, nil), true, nil, nil},
+		{"tier2_multiple_domain_label_matches_fail_closed", "Acme", "", resp([]apolloSearchOrg{org("o1", "Beta", "acme.com", "", ""), org("o2", "Gamma", "acme.co.uk", "", "")}, nil), false, nil, nil},
+		{"slash_suffix_query_matches_bare_org", "QIAGEN AARHUS A/S", "qiagenaarhus.com", resp([]apolloSearchOrg{org("o1", "QIAGEN Aarhus", "qiagenaarhus.com", "", "")}, nil), true, nil, nil},
+		{"slash_all_suffix_query_rejected", "A/S", "", resp([]apolloSearchOrg{org("o1", "A/S", "as-example.com", "", "")}, nil), false, nil, nil},
 		{"domainless_single_match_rejected", "STAT-Dx Life S.L.", "", resp([]apolloSearchOrg{org("o1", "STAT-DX LIFE SL", "", "", "")}, nil), false, nil, nil},
 		{"nil_response", "Acme Corp", "", nil, false, nil, nil},
 		{"all_suffix_query", "Co., Ltd.", "", resp([]apolloSearchOrg{org("o1", "Co., Ltd.", "coltd.com", "", "")}, nil), false, nil, nil},

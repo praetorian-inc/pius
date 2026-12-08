@@ -78,7 +78,7 @@ func (p *ApolloPlugin) Run(ctx context.Context, input plugins.Input) ([]plugins.
 	orgName := strings.TrimSpace(input.OrgName)
 	domain := strings.TrimSpace(input.Domain)
 
-	if domain == "" && (orgName == "" || len(gleifBrandTokens(orgName)) == 0) {
+	if domain == "" && (orgName == "" || len(apolloBrandTokens(orgName)) == 0) {
 		return nil, nil
 	}
 
@@ -406,17 +406,17 @@ func buildOrgSearchFindings(orgName string, match *apolloMatchedOrg, enriched *a
 
 func isApolloSuffixWord(word string) bool {
 	cleaned := strings.ReplaceAll(strings.TrimRight(word, ".,;"), ".", "")
+	cleaned = strings.ReplaceAll(cleaned, "/", "")
 	return whoisdata.LegalSuffixes[strings.ToLower(cleaned)]
 }
 
-// apolloSearchQuery trims trailing corporate legal suffixes (and any dangling
-// "&" left behind, e.g. "Tiffany & Co." or "Acme GmbH & Co. KG") for Apollo's
-// q_organization_name filter while preserving hyphens, casing, apostrophes,
-// and interior punctuation. Falls back to the trimmed input if stripping would
-// empty the string.
-func apolloSearchQuery(orgName string) string {
-	trimmed := strings.TrimSpace(orgName)
-	words := strings.Fields(trimmed)
+// stripApolloTrailingSuffixes trims trailing corporate legal suffixes (including
+// slash-separated forms like "A/S" or "N/V" and any dangling "&" left behind,
+// e.g. "Tiffany & Co." or "Acme GmbH & Co. KG") while preserving hyphens,
+// casing, apostrophes, and interior punctuation. Returns "" when all words are
+// suffixes.
+func stripApolloTrailingSuffixes(orgName string) string {
+	words := strings.Fields(orgName)
 	end := len(words)
 	for end > 0 {
 		if isApolloSuffixWord(words[end-1]) {
@@ -429,12 +429,19 @@ func apolloSearchQuery(orgName string) string {
 		}
 		break
 	}
-	q := strings.TrimRight(strings.Join(words[:end], " "), ",; ")
-	return cmp.Or(q, trimmed)
+	return strings.TrimRight(strings.Join(words[:end], " "), ",; ")
+}
+
+func apolloSearchQuery(orgName string) string {
+	return cmp.Or(stripApolloTrailingSuffixes(orgName), strings.TrimSpace(orgName))
+}
+
+func apolloBrandTokens(name string) []string {
+	return gleifBrandTokens(stripApolloTrailingSuffixes(name))
 }
 
 func apolloOrgNameMatches(queryTokens []string, candidateName string) bool {
-	return len(queryTokens) > 0 && slices.Equal(queryTokens, gleifBrandTokens(candidateName))
+	return len(queryTokens) > 0 && slices.Equal(queryTokens, apolloBrandTokens(candidateName))
 }
 
 // apolloDomainLabelMatches rescues post-acquisition rebrands (e.g. query
@@ -462,15 +469,7 @@ func apolloDomainLabelMatches(queryTokens []string, primaryDomain string) bool {
 	return label == joined || slices.Equal(gleifTokens(label), queryTokens)
 }
 
-func selectUniqueApolloOrg(orgName string, resp *apolloSearchResponse) (*apolloMatchedOrg, bool) {
-	if resp == nil {
-		return nil, false
-	}
-	queryTokens := gleifBrandTokens(orgName)
-	if len(queryTokens) == 0 {
-		return nil, false
-	}
-
+func collectApolloCandidates(resp *apolloSearchResponse, match func(*apolloMatchedOrg) bool) []*apolloMatchedOrg {
 	var candidates []*apolloMatchedOrg
 	for _, group := range []struct {
 		records   []apolloSearchOrg
@@ -481,15 +480,33 @@ func selectUniqueApolloOrg(orgName string, resp *apolloSearchResponse) (*apolloM
 	} {
 		for _, rec := range group.records {
 			incoming := parseApolloSearchOrg(rec, group.isAccount)
-			if apolloOrgNameMatches(queryTokens, incoming.name) || apolloDomainLabelMatches(queryTokens, incoming.primaryDomain) {
+			if match(incoming) {
 				candidates = mergeApolloCandidate(candidates, incoming)
 			}
 		}
 	}
-
-	candidates = slices.DeleteFunc(candidates, func(c *apolloMatchedOrg) bool {
+	return slices.DeleteFunc(candidates, func(c *apolloMatchedOrg) bool {
 		return !c.hasDomains()
 	})
+}
+
+func selectUniqueApolloOrg(orgName string, resp *apolloSearchResponse) (*apolloMatchedOrg, bool) {
+	if resp == nil {
+		return nil, false
+	}
+	queryTokens := apolloBrandTokens(orgName)
+	if len(queryTokens) == 0 {
+		return nil, false
+	}
+
+	candidates := collectApolloCandidates(resp, func(c *apolloMatchedOrg) bool {
+		return apolloOrgNameMatches(queryTokens, c.name)
+	})
+	if len(candidates) == 0 {
+		candidates = collectApolloCandidates(resp, func(c *apolloMatchedOrg) bool {
+			return apolloDomainLabelMatches(queryTokens, c.primaryDomain)
+		})
+	}
 	if len(candidates) != 1 {
 		return nil, false
 	}
