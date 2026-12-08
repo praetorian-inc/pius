@@ -24,18 +24,20 @@ func init() {
 }
 
 const (
-	wikidataEndpoint        = "https://query.wikidata.org/sparql"
-	wikidataEntityEndpoint  = "https://www.wikidata.org/w/api.php"
-	wikidataBatchSize       = 50
-	wikidataMaxCandidates   = 500
-	wikidataMaxResponse     = 10 * 1024 * 1024
-	wikidataMaxAttempts     = 3
-	wikidataOtherOwnerScore = 0
-	wikidataEndedScore      = 10
-	wikidataBaseScore       = 40
-	wikidataMaxScore        = 60
-	wikidataReferenceScore  = 5
-	wikidataReciprocalScore = 10
+	wikidataEndpoint               = "https://query.wikidata.org/sparql"
+	wikidataEntityEndpoint         = "https://www.wikidata.org/w/api.php"
+	wikidataBatchSize              = 25
+	wikidataMaxCandidates          = 500
+	wikidataMaxResponse            = 10 * 1024 * 1024
+	wikidataMaxAttempts            = 3
+	wikidataOtherOwnerScore        = 0
+	wikidataEndedScore             = 10
+	wikidataOwnedBaseScore         = 35
+	wikidataBaseScore              = 40
+	wikidataMaxScore               = 60
+	wikidataReferenceScore         = 5
+	wikidataReciprocalScore        = 10
+	wikidataMinOwnershipProportion = 0.50
 )
 
 const (
@@ -45,15 +47,22 @@ const (
 )
 
 const (
-	wdPropertyStatedIn        = "P248"
+	wdPropertyInstanceOf      = "P31"
 	wdPropertyOwner           = "P127"
-	wdPropertyOfficialName    = "P1448"
+	wdPropertyStatedIn        = "P248"
+	wdPropertySubsidiary      = "P355"
 	wdPropertyStartTime       = "P580"
 	wdPropertyEndTime         = "P582"
+	wdPropertyParent          = "P749"
 	wdPropertyReferenceURL    = "P854"
 	wdPropertyOfficialWebsite = "P856"
-	wdPropertySubsidiary      = "P355"
-	wdPropertyParent          = "P749"
+	wdPropertyProportion      = "P1107"
+	wdPropertyOfficialName    = "P1448"
+)
+
+const (
+	wdUnitRatio   = "1"
+	wdUnitPercent = "http://www.wikidata.org/entity/Q11229"
 )
 
 type WikidataPlugin struct {
@@ -80,7 +89,7 @@ func NewWikidataPlugin(httpClient *http.Client) *WikidataPlugin {
 func (p *WikidataPlugin) Name() string { return "wikidata" }
 
 func (p *WikidataPlugin) Description() string {
-	return "Wikidata: discovers reviewable subsidiary websites from dated corporate relationship claims"
+	return "Wikidata: discovers reviewable subsidiary and owned-property websites from dated corporate relationship claims"
 }
 
 func (p *WikidataPlugin) Category() string { return "domain" }
@@ -150,48 +159,48 @@ func (p *WikidataPlugin) resolveCompany(
 func (p *WikidataPlugin) collectEvidence(
 	ctx context.Context,
 	targetID string,
-) ([]entityEvidence, error) {
+) (wikidataEvidence, error) {
 	entityIDs, err := p.discoverEntityIDs(ctx, targetID)
 	if err != nil {
-		return nil, err
+		return wikidataEvidence{}, err
 	}
 	if len(entityIDs) == 0 {
-		return []entityEvidence{}, nil
+		return wikidataEvidence{}, nil
 	}
 
-	documentIDs := append([]string{targetID}, entityIDs...)
-	documents, err := p.fetchEntities(ctx, strutil.Unique(documentIDs), "labels|claims")
+	documentIDs := strutil.Unique(append([]string{targetID}, entityIDs...))
+	documents, err := p.fetchEntities(ctx, documentIDs, "labels|claims")
 	if err != nil {
-		return nil, err
+		return wikidataEvidence{}, err
 	}
 
-	relatedIDs := relatedEntityIDs(documents, entityIDs, targetID)
-	missingIDs := missingEntityIDs(documents, relatedIDs)
-	if len(missingIDs) > 0 {
-		labels, err := p.fetchEntities(ctx, missingIDs, "labels")
-		if err != nil {
-			return nil, err
-		}
-		for entityID, document := range labels {
-			documents[entityID] = document
-		}
-	}
-	return buildEntityEvidence(targetID, entityIDs, documents), nil
+	return wikidataEvidence{
+		entities:          buildEntityEvidence(targetID, entityIDs, documents),
+		targetRootDomains: extractTargetRootDomains(documents[targetID], p.currentTime()),
+	}, nil
 }
 
 func (p *WikidataPlugin) buildFindings(
 	orgName string,
 	target companyResolution,
-	entities []entityEvidence,
+	evidence wikidataEvidence,
 ) []plugins.Finding {
+	now := p.currentTime()
+	verifiedSubsidiaries := verifiedDirectSubsidiaries(evidence.entities, target.id, now)
 	bestByDomain := make(map[string]plugins.Finding)
-	for _, entity := range entities {
-		assessment := assessRelationship(entity, target.id, p.currentTime())
-		if !assessment.hasRelationship {
+	for _, entity := range evidence.entities {
+		assessment := assessRelationship(entity, target.id, now, verifiedSubsidiaries)
+		if !isEmittableAssessment(assessment) {
+			continue
+		}
+		if assessment.ownedOnly && shouldSuppressOwnedEntity(entity, now) {
 			continue
 		}
 
-		for _, website := range bestWebsitesByDomain(entity.websites, p.currentTime()) {
+		for _, website := range bestWebsitesByDomain(entity.websites, now) {
+			if assessment.ownedOnly && shouldSkipOwnedWebsite(website.domain, evidence.targetRootDomains) {
+				continue
+			}
 			finding := p.newFinding(orgName, target, entity, assessment, website)
 			current, exists := bestByDomain[finding.Value]
 			if !exists || betterWikidataFinding(finding, current) {
@@ -220,6 +229,11 @@ func (p *WikidataPlugin) newFinding(
 	assessment relationshipAssessment,
 	website websiteClaim,
 ) plugins.Finding {
+	relationshipType := "subsidiary"
+	if assessment.ownedOnly {
+		relationshipType = "owned"
+	}
+
 	finding := plugins.Finding{
 		Type:   plugins.FindingDomain,
 		Value:  website.domain,
@@ -234,6 +248,7 @@ func (p *WikidataPlugin) newFinding(
 			"website":                 website.url,
 			"relationship_properties": assessment.details,
 			"relationship_status":     assessment.status,
+			"relationship_type":       relationshipType,
 		},
 	}
 
@@ -357,6 +372,7 @@ type entityReference struct {
 }
 
 type entitySnak struct {
+	SnakType  string          `json:"snaktype"`
 	DataValue entityDataValue `json:"datavalue"`
 }
 
@@ -372,6 +388,11 @@ type entityTimeValue struct {
 	Time string `json:"time"`
 }
 
+type entityQuantityValue struct {
+	Amount string `json:"amount"`
+	Unit   string `json:"unit"`
+}
+
 type datedClaim struct {
 	statement  string
 	rank       string
@@ -380,9 +401,16 @@ type datedClaim struct {
 	referenced bool
 }
 
+type proportionClaim struct {
+	present bool
+	valid   bool
+	ratio   float64
+}
+
 type relationshipClaim struct {
 	datedClaim
-	property string
+	property   string
+	proportion proportionClaim
 }
 
 type affiliationClaim struct {
@@ -401,9 +429,15 @@ type websiteClaim struct {
 type entityEvidence struct {
 	id            string
 	name          string
+	instanceTypes []string
 	relationships []relationshipClaim
 	affiliations  []affiliationClaim
 	websites      []websiteClaim
+}
+
+type wikidataEvidence struct {
+	entities          []entityEvidence
+	targetRootDomains map[string]struct{}
 }
 
 type relationshipAssessment struct {
@@ -413,5 +447,6 @@ type relationshipAssessment struct {
 	note            string
 	referenced      bool
 	reciprocal      bool
+	ownedOnly       bool
 	hasRelationship bool
 }
