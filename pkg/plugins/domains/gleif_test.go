@@ -379,9 +379,25 @@ func TestGLEIFPlugin_Run_ContextCanceled(t *testing.T) {
 
 	p := newGLEIFPlugin(srv.URL)
 	_, err := p.Run(ctx, plugins.Input{OrgName: "Acme Corp"})
-	if err != nil {
-		assert.ErrorIs(t, err, context.Canceled)
-	}
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestGLEIFPlugin_Run_ContextCanceledDuringResolve(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srv := newGLEIFMockServer(t, map[string]http.HandlerFunc{
+		"/fuzzycompletions": jsonHandler(gleifFuzzyMultiResp("A", "B")),
+		"/lei-records/A": func(w http.ResponseWriter, _ *http.Request) {
+			cancel()
+			_, _ = w.Write(gleifRecordResp(makeLEI("A", "Acme Leaf", "US", true)))
+		},
+		"/lei-records/B": failRoute(t, "resolve must stop after cancellation"),
+	})
+
+	findings, err := (&GLEIFPlugin{client: client.NewNoRetry(), baseURL: srv.URL}).Run(ctx, plugins.Input{OrgName: "Acme"})
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Empty(t, findings)
 }
 
 func TestGLEIFPlugin_Run_PreseedData_ContainsCountry(t *testing.T) {
@@ -1645,7 +1661,9 @@ func TestGLEIFPlugin_Run_UltimateChildren_DirectAndIndirectDeduplication(t *test
 			"/lei-records/LEI_LEAF/direct-children": jsonHandler(gleifChildrenResp(1, 1)), "/lei-records/LEI001/ultimate-children": jsonHandler(gleifChildrenResp(1, 1, indirectSub)),
 		})
 		assert.NotContains(t, names, "Acme Leaf LLC")
-		assertGLEIFFinding(t, names, "Acme Grandchild GmbH", "", 10, 40, true)
+		justification := assertGLEIFFinding(t, names, "Acme Grandchild GmbH", "", 10, 40, true).Confidences[0].Justification
+		assert.Contains(t, justification, "candidate #2; skipped 1 earlier candidates")
+		assert.NotContains(t, justification, "leaf entities")
 	})
 }
 
@@ -1726,6 +1744,62 @@ func TestGLEIFPlugin_Run_ParentLEIsQueryDirectChildrenOnly(t *testing.T) {
 	assert.Equal(t, []string{"/lei-records/LEI001/ultimate-children"}, ultimatePaths)
 	assert.Subset(t, directPaths, []string{"/lei-records/LEI_DP/direct-children", "/lei-records/LEI_UP/direct-children"})
 	assert.Subset(t, gleifFindingValues(findings), []string{"Acme US Grandchild", "Acme EU", "Beta Holdings"})
+}
+
+func TestGLEIFPlugin_ResolveEntity_RanksCandidates(t *testing.T) {
+	withUltimateParentLink := func(r leiRecord) leiRecord {
+		r.Relationships.UltimateParent.Links = map[string]string{"relationship-record": "https://api.gleif.org/..."}
+		return r
+	}
+	inactive := makeLEI("DEAD", "SIEBENSTERN", "DE", true)
+	inactive.Attributes.Entity.Status = "INACTIVE"
+	fixtures := []leiRecord{
+		makeLEI("AB", "Qiagen AB", "SE", true),
+		makeLEI("AG", "Qiagen AG", "CH", true),
+		withDirectChildrenLink(makeLEI("MID", "QIAGEN GMBH", "DE", true)),
+		withUltimateChildrenLink(withDirectChildrenLink(makeLEI("TOP", "QIAGEN N.V.", "NL", false))),
+		withUltimateParentLink(withDirectChildrenLink(makeLEI("BMID", "QIAGEN Holding B.V.", "NL", false))),
+		makeLEI("AAR", "QIAGEN AARHUS A/S", "DK", true),
+		makeLEI("PL", "Pfizer", "SE", true),
+		withDirectChildrenLink(makeLEI("PI", "PFIZER INC.", "US", false)),
+		makeLEI("TL", "Target Australia Pty Ltd", "AU", true),
+		withDirectChildrenLink(makeLEI("TK", "Tarkett", "FR", false)),
+		withUltimateParentLink(makeLEI("BLEAF", "Siemens", "DE", false)),
+		inactive,
+	}
+
+	for _, tc := range []struct {
+		name, input string
+		fuzzy       []string
+		wantID      string
+		wantRank    int
+	}{
+		{"ultimate over intermediate and leaf", "QIAGEN", []string{"AB", "MID", "TOP"}, "TOP", 2},
+		{"intermediate over leaf", "QIAGEN", []string{"AB", "MID"}, "MID", 1},
+		{"broken-chain holding is intermediate", "QIAGEN", []string{"BMID", "TOP"}, "TOP", 1},
+		{"exact suffixed name keeps top subsidiary", "qiagen  AG", []string{"AG", "MID", "TOP"}, "AG", 0},
+		{"slash suffix counts as legal suffix", "QIAGEN AARHUS A/S", []string{"AAR", "TOP"}, "AAR", 0},
+		{"bare brand promotes over same-named leaf", "Pfizer", []string{"PL", "PI"}, "PI", 1},
+		{"unrelated holding does not override", "Target", []string{"TL", "TK"}, "TL", 0},
+		{"leaf-only fallback, inactive skipped", "Siemens", []string{"DEAD", "BLEAF"}, "BLEAF", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			routes := map[string]http.HandlerFunc{
+				"/fuzzycompletions": jsonHandler(gleifFuzzyMultiResp(tc.fuzzy...)),
+				"*":                 failRoute(t, "unexpected request"),
+			}
+			for _, r := range fixtures {
+				routes["/lei-records/"+r.ID] = jsonHandler(gleifRecordResp(r))
+			}
+			srv := newGLEIFMockServer(t, routes)
+
+			record, rank, err := (&GLEIFPlugin{client: client.NewNoRetry(), baseURL: srv.URL}).resolveEntity(context.Background(), tc.input)
+			require.NoError(t, err)
+			require.NotNil(t, record)
+			assert.Equal(t, tc.wantID, record.ID)
+			assert.Equal(t, tc.wantRank, rank)
+		})
+	}
 }
 
 func TestGLEIFPlugin_ResolveEntity_HasChildrenLinkOptimization(t *testing.T) {

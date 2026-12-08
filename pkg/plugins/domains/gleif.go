@@ -101,6 +101,9 @@ func (p *GLEIFPlugin) Run(ctx context.Context, input plugins.Input) ([]plugins.F
 
 	primary, candidateRank, err := p.resolveEntity(ctx, input.OrgName)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		log.Printf("[gleif] resolve failed for %q: %v", input.OrgName, err)
 		return nil, nil
 	}
@@ -194,7 +197,7 @@ func hasUltimateChildren(record *leiRecord) bool {
 // each, and returns their confirmed GLEIF names for primary and sibling metadata.
 // Best-effort: errors log and continue.
 func (p *GLEIFPlugin) enrichParents(ctx context.Context, primary *leiRecord, out *gleifResults) ([]gleifParent, string) {
-	if !hasParent(primary) {
+	if !hasRelationshipRecord(primary.Relationships.DirectParent) {
 		return nil, ""
 	}
 
@@ -601,31 +604,99 @@ func isNotFound(err error) bool {
 	return err != nil && strings.Contains(err.Error(), fmt.Sprintf("status %d", http.StatusNotFound))
 }
 
-// resolveEntity resolves a company name to a GLEIF entity with corporate
-// hierarchy. Fuzzycompletions may return a leaf entity first (e.g. a regional
-// subsidiary with no children), so we try candidates until we find one that
-// has a parent or children — those are the ones worth traversing.
-// Returns the record and the 0-based candidate index (for confidence scoring).
+// resolveEntity resolves a company name to the GLEIF entity to root the
+// hierarchy at. Among ACTIVE candidates with a parent or children it prefers,
+// in fuzzycompletions order: an exact legal-name match of the top candidate
+// when the input carries a legal suffix, then an ultimate holding, then an
+// intermediate holding (both brand-prefixed with children), then the first
+// remaining candidate. Returns the record and its 0-based candidate index.
 func (p *GLEIFPlugin) resolveEntity(ctx context.Context, name string) (*leiRecord, int, error) {
 	leis, err := p.fuzzyResolve(ctx, name)
 	if err != nil {
 		return nil, 0, err
 	}
 
+	brand := gleifBrandTokens(name)
+	namesLegalEntity := hasLegalSuffix(name)
+	var intermediate, fallback *leiRecord
+	var intermediateRank, fallbackRank int
+	topActive := true
+
 	for i, lei := range leis {
+		if ctx.Err() != nil {
+			return nil, 0, ctx.Err()
+		}
+
 		record, err := p.getRecord(ctx, lei)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, 0, ctx.Err()
+			}
 			log.Printf("[gleif] candidate %s failed: %v", lei, err)
 			continue
 		}
 		if record.Attributes.Entity.Status != "ACTIVE" {
 			continue
 		}
-		if hasParent(record) || p.hasChildren(ctx, record) {
+		isTop := topActive
+		topActive = false
+
+		parent := hasParent(record)
+		children := hasDirectChildren(record) || hasUltimateChildren(record)
+		if !parent && !children {
+			// Records without relationship links (legacy fixtures) fall back to the probe.
+			children = p.hasChildren(ctx, record)
+		}
+		if ctx.Err() != nil {
+			return nil, 0, ctx.Err()
+		}
+		if !parent && !children {
+			continue
+		}
+
+		legalName := record.Attributes.Entity.LegalName.Name
+		if isTop && namesLegalEntity && sameLegalName(name, legalName) {
 			return record, i, nil
 		}
+
+		holding := children && legalNameHasBrandPrefix(legalName, brand)
+		switch {
+		case holding && !parent:
+			return record, i, nil
+		case holding && intermediate == nil:
+			intermediate, intermediateRank = record, i
+		case !holding && fallback == nil:
+			fallback, fallbackRank = record, i
+		}
 	}
-	return nil, 0, nil
+
+	if intermediate != nil {
+		return intermediate, intermediateRank, nil
+	}
+
+	return fallback, fallbackRank, nil
+}
+
+// hasLegalSuffix reports whether name ends in a legal form ("AG", "Oy", "A/S", "N.V."),
+// i.e. names one legal entity rather than a bare brand.
+func hasLegalSuffix(name string) bool {
+	fields := strings.Fields(strings.ToLower(name))
+	if len(fields) < 2 {
+		return false
+	}
+
+	suffix := strings.Map(func(r rune) rune {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return r
+		}
+		return -1
+	}, fields[len(fields)-1])
+
+	return whoisdata.LegalSuffixes[suffix]
+}
+
+func sameLegalName(a, b string) bool {
+	return strings.EqualFold(strings.Join(strings.Fields(a), " "), strings.Join(strings.Fields(b), " "))
 }
 
 // ── API methods ───────────────────────────────────────────────────────────────
@@ -763,9 +834,10 @@ func (p *GLEIFPlugin) getRelationRecords(ctx context.Context, lei, relation stri
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-// hasParent reports whether the record has a registered direct parent LEI.
+// hasParent reports whether the record has a registered direct or ultimate parent LEI.
 func hasParent(record *leiRecord) bool {
-	return hasRelationshipRecord(record.Relationships.DirectParent)
+	return hasRelationshipRecord(record.Relationships.DirectParent) ||
+		hasRelationshipRecord(record.Relationships.UltimateParent)
 }
 
 // recordToPreseed converts a GLEIF LEI record to a FindingPreseed with
@@ -798,7 +870,7 @@ func (p *GLEIFPlugin) recordToPreseed(record leiRecord, relation, corporateParen
 			fmt.Sprintf("Resolved %q to GLEIF entity %q (top candidate)", p.orgName, p.primaryName))
 	} else {
 		plugins.AddConfidence(&f, 10,
-			fmt.Sprintf("Resolved %q to GLEIF entity %q (candidate #%d, skipped %d leaf entities)",
+			fmt.Sprintf("Resolved %q to GLEIF entity %q (candidate #%d; skipped %d earlier candidates)",
 				p.orgName, p.primaryName, p.candidateRank+1, p.candidateRank))
 	}
 
