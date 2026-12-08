@@ -123,45 +123,6 @@ func TestApolloPlugin_Metadata(t *testing.T) {
 	assert.Contains(t, p.Description(), "APOLLO_API_KEY")
 }
 
-// ── stripScheme ───────────────────────────────────────────────────────────────
-
-func TestStripScheme(t *testing.T) {
-	tests := []struct {
-		input    string
-		expected string
-	}{
-		// Existing valid cases
-		{"https://blog.example.com/path", "blog.example.com"},
-		{"http://example.com", "example.com"},
-		{"example.com", "example.com"},
-		{"https://example.com/", "example.com"},
-		{"HTTPS://EXAMPLE.COM", "example.com"},
-		{"example.com.", "example.com"},
-		{"  example.com  ", "example.com"},
-		{"", ""},
-		// www. stripping
-		{"https://www.acme.com/about", "acme.com"},
-		{"www.acme.com", "acme.com"},
-		{"WWW.ACME.COM/path", "acme.com"},
-		{"www.acme.co.uk", "acme.co.uk"},
-		{"https://www.blog.acme.io", "blog.acme.io"},
-		{"https://blog.acme.io/posts", "blog.acme.io"},
-		// Public-suffix www. preserved
-		{"https://www.com", "www.com"},
-		{"www.com", "www.com"},
-		{"https://www.co.uk", "www.co.uk"},
-		{"www.co.uk", "www.co.uk"},
-		// Representative rejection smoke rows (full rejection matrix lives in TestExtractHost)
-		{"192.168.1.1", ""},
-		{"localhost", ""},
-	}
-	for _, tt := range tests {
-		t.Run(tt.input, func(t *testing.T) {
-			assert.Equal(t, tt.expected, stripScheme(tt.input))
-		})
-	}
-}
-
 // ── extractFindings ───────────────────────────────────────────────────────────
 
 func TestApolloPlugin_ExtractFindings_AllFields(t *testing.T) {
@@ -1056,16 +1017,6 @@ func TestApolloPlugin_AppearsinList(t *testing.T) {
 	assert.True(t, found)
 }
 
-// ── Edge cases ────────────────────────────────────────────────────────────────
-
-func TestStripScheme_URLWithPath(t *testing.T) {
-	assert.Equal(t, "blog.acme.com", stripScheme("https://blog.acme.com/posts/2025"))
-}
-
-func TestStripScheme_PlainDomain(t *testing.T) {
-	assert.Equal(t, "acme-corp.com", stripScheme("acme-corp.com"))
-}
-
 // TestApolloPlugin_Run_DomainQueryJustification and its org-name counterpart pin
 // which query actually resolved the organization — the one thing that separates
 // a precise Apollo answer from an ambiguous one.
@@ -1157,21 +1108,36 @@ func TestApolloPlugin_Run_OrgNameQueryJustification(t *testing.T) {
 
 func apolloStrPtr(s string) *string { return &s }
 
-func TestExtractHost(t *testing.T) {
+func TestNormalizeApolloDomain(t *testing.T) {
 	tests := []struct {
 		input    string
 		expected string
 	}{
-		// Preserves www. verbatim
-		{"https://www.example.com/path", "www.example.com"},
-		{"WWW.ACME.COM/about", "www.acme.com"},
-		{"www.acme.co.uk", "www.acme.co.uk"},
-		{"www.com", "www.com"},
-		// Strips scheme, port, path, trailing dot, and lowercases
+		// Valid domains & URLs
+		{"https://blog.example.com/path", "blog.example.com"},
+		{"http://example.com", "example.com"},
+		{"example.com", "example.com"},
+		{"https://example.com/", "example.com"},
+		{"HTTPS://EXAMPLE.COM", "example.com"},
+		{"example.com.", "example.com"},
+		{"  example.com  ", "example.com"},
+		{"https://blog.acme.com/posts/2025", "blog.acme.com"},
+		{"acme-corp.com", "acme-corp.com"},
 		{"https://blog.acme.io:8443/posts?x=1", "blog.acme.io"},
-		{"EXAMPLE.COM.", "example.com"},
 		{"https://acme.com/foo@bar", "acme.com"},
 		{"https://münchen.de", "münchen.de"},
+		// www. stripping and subdomain preservation
+		{"https://www.acme.com/about", "acme.com"},
+		{"www.acme.com", "acme.com"},
+		{"WWW.ACME.COM/path", "acme.com"},
+		{"www.acme.co.uk", "acme.co.uk"},
+		{"https://www.blog.acme.io", "blog.acme.io"},
+		{"https://blog.acme.io/posts", "blog.acme.io"},
+		// Public-suffix www. preserved
+		{"https://www.com", "www.com"},
+		{"www.com", "www.com"},
+		{"https://www.co.uk", "www.co.uk"},
+		{"www.co.uk", "www.co.uk"},
 		// Rejects IPs, malformed URLs, non-HTTP(S) schemes, userinfo, numeric TLDs, wildcards, invalid labels
 		{"192.168.1.1", ""},
 		{"http://192.168.1.1:8080", ""},
@@ -1197,7 +1163,7 @@ func TestExtractHost(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.input, func(t *testing.T) {
-			assert.Equal(t, tt.expected, extractPlausibleHost(tt.input))
+			assert.Equal(t, tt.expected, normalizeApolloDomain(tt.input))
 		})
 	}
 }

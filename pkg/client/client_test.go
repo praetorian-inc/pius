@@ -873,10 +873,10 @@ func TestSanitizeErrorText(t *testing.T) {
 		},
 		{
 			name:       "ignores_empty_and_whitespace_secrets",
-			input:      "plain error message",
+			input:      "C+++ error %20%20%20 %09%0A + %20 %00%1B",
 			maxBytes:   256,
-			secrets:    []string{"", "   ", "\t\n"},
-			want:       "plain error message",
+			secrets:    []string{"", " ", "   ", "\t\n", "\x00\x1b", "\xff\xfe"},
+			want:       "C+++ error %20%20%20 %09%0A + %20 %00%1B",
 			notContain: []string{"REDACTED"},
 		},
 	}
@@ -898,4 +898,18 @@ func TestSanitizeErrorText(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestClient_Get_IgnoresWhitespaceOnlyQuerySecret(t *testing.T) {
+	// ?key=+++ decodes to "   " (raw len 3 < minSecretLen, so extractRawQuerySecrets skips it),
+	// while url.QueryEscape("   ") replaced with %20 is "%20%20%20" (len 9 >= minSecretLen).
+	// Whitespace-only secrets must not inject %20%20%20 into the redaction list.
+	errMsg, serverURL := do422Get(t, "?key=+++", nil, func(_ *http.Request) string {
+		return "validation failed: literal %20%20%20 token"
+	})
+
+	snippet, ok := strings.CutPrefix(errMsg, "unexpected status 422 from "+serverURL+"?key=REDACTED: ")
+	require.True(t, ok, "expected body snippet after sanitized URL in %q", errMsg)
+	assert.Contains(t, snippet, "literal %20%20%20 token")
+	assert.NotContains(t, snippet, "REDACTED")
 }

@@ -64,6 +64,34 @@ func TestIsDomainName(t *testing.T) {
 	}
 }
 
+// ── stripScheme ───────────────────────────────────────────────────────────
+
+func TestStripScheme(t *testing.T) {
+	tests := []struct {
+		input    string
+		expected string
+	}{
+		{"https://blog.example.com/path", "blog.example.com"},
+		{"http://example.com", "example.com"},
+		{"example.com", "example.com"},
+		{"https://example.com/", "example.com"},
+		{"HTTPS://EXAMPLE.COM", "example.com"},
+		{"example.com.", "example.com"},
+		{"  example.com  ", "example.com"},
+		{"", ""},
+		// Preserves existing github-org and favicon-hash caller contracts:
+		{"https://www.example.com/path", "www.example.com"},
+		{"https://dev_blog.acme.com/posts", "dev_blog.acme.com"},
+		{"dev_api.example.com", "dev_api.example.com"},
+		{"1.2.3.4:8443", "1.2.3.4"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.input, func(t *testing.T) {
+			assert.Equal(t, tt.expected, stripScheme(tt.input))
+		})
+	}
+}
+
 // ── FilterWildcardDomains ───────────────────────────────────────────────────
 
 // mockResolver intercepts DNS queries for testing.

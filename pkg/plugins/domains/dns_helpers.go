@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math"
 	"net"
+	"net/url"
 	"strings"
 	"time"
 
@@ -42,6 +43,24 @@ func normalizeDomain(domain string) string {
 	domain = strings.TrimSuffix(domain, ".")
 	domain = strings.ToLower(domain)
 	return domain
+}
+
+// stripScheme removes URL scheme and path, returning just the host.
+// "https://blog.example.com/path" → "blog.example.com"
+func stripScheme(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "https://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	host := strings.ToLower(u.Hostname())
+	return strings.TrimSuffix(host, ".")
 }
 
 // matchesDomain returns true if host equals domain or is a subdomain of domain.

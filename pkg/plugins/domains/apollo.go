@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/netip"
 	"net/url"
 	"os"
 	"slices"
@@ -312,7 +311,7 @@ func appendApolloFinding(
 	score int,
 	justification string,
 ) []plugins.Finding {
-	domain := stripScheme(raw)
+	domain := normalizeApolloDomain(raw)
 	if domain == "" || seen[domain] {
 		return findings
 	}
@@ -481,10 +480,10 @@ func parseApolloSearchOrg(rec apolloSearchOrg, isAccount bool) *apolloMatchedOrg
 
 	var primaryDomain string
 	if rec.PrimaryDomain != nil {
-		primaryDomain = stripScheme(*rec.PrimaryDomain)
+		primaryDomain = normalizeApolloDomain(*rec.PrimaryDomain)
 	}
 	if primaryDomain == "" && rec.Domain != nil {
-		primaryDomain = stripScheme(*rec.Domain)
+		primaryDomain = normalizeApolloDomain(*rec.Domain)
 	}
 
 	m := &apolloMatchedOrg{
@@ -607,12 +606,24 @@ func parseApolloErrorField(raw json.RawMessage) string {
 
 // ── Hostname extraction and normalization ─────────────────────────────────────
 
-// stripScheme extracts a normalized, plausible non-IP hostname and strips a
-// leading "www." prefix when the remainder is still a registrable domain.
+// normalizeApolloDomain extracts a normalized, plausible non-IP hostname from
+// an Apollo URL or domain field, stripping a leading "www." prefix when the
+// remainder is still a registrable domain.
 // "https://www.acme.com/about" → "acme.com", "https://www.com" → "www.com".
-func stripScheme(raw string) string {
-	host := extractPlausibleHost(raw)
-	if host == "" {
+func normalizeApolloDomain(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "https://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil {
+		return ""
+	}
+	host := normalizeDomain(u.Hostname())
+	if !isPlausibleApolloHost(host) {
 		return ""
 	}
 	if trimmed, ok := strings.CutPrefix(host, "www."); ok {
@@ -623,36 +634,12 @@ func stripScheme(raw string) string {
 	return host
 }
 
-// extractPlausibleHost parses raw as an HTTP(S) URL or bare host, rejecting IPs,
-// non-HTTP(S) schemes, userinfo, and implausible hostnames while preserving
-// host-exact prefixes such as "www.".
-func extractPlausibleHost(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return ""
-	}
-	if _, err := netip.ParseAddr(strings.Trim(raw, "[]")); err == nil {
-		return ""
-	}
-	if !strings.Contains(raw, "://") {
-		raw = "https://" + raw
-	}
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil {
-		return ""
-	}
-	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
-	if !isPlausibleHostname(host) {
-		return ""
-	}
-	return host
-}
-
-func isPlausibleHostname(host string) bool {
-	if !whois.IsPlausibleDomain(host) {
-		return false
-	}
-	if _, err := netip.ParseAddr(host); err == nil {
+// isPlausibleApolloHost verifies that host is a multi-label, non-IP, non-wildcard
+// DNS hostname with valid RFC 1035/1123 label syntax and a non-numeric TLD.
+// Uses isDomainName + whois.IsPlausibleDomain instead of the idna package
+// (pinned v0.52.0 is affected by GO-2026-5026 and idna.Lookup omits DNS length checks).
+func isPlausibleApolloHost(host string) bool {
+	if !isDomainName(host) || !whois.IsPlausibleDomain(host) {
 		return false
 	}
 	labels := strings.Split(host, ".")

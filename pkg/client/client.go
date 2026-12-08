@@ -288,7 +288,11 @@ func extractParsedQuerySecrets(q url.Values, add func(string)) {
 }
 
 func addEncodedSecretVariants(value string, add func(string)) {
-	add(value)
+	normalized := normalizeSnippet(value)
+	if normalized == "" {
+		return
+	}
+	add(normalized)
 	escaped := url.QueryEscape(value)
 	add(escaped)
 	add(strings.ReplaceAll(escaped, "+", "%20"))
