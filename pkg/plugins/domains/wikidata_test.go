@@ -25,6 +25,8 @@ type wikidataTestResponses struct {
 	relationships []map[string]any
 	discovery     map[string][]map[string]any
 	failSPARQL    map[string]int
+	failSearch    int
+	failEntities  map[string]int
 	claims        []map[string]any
 	entityLabels  map[string]string
 }
@@ -85,6 +87,10 @@ func newWikidataPluginWithRecorder(t *testing.T, responses wikidataTestResponses
 
 		switch action {
 		case "wbsearchentities":
+			if responses.failSearch != 0 {
+				w.WriteHeader(responses.failSearch)
+				return
+			}
 			results := make([]entitySearchResult, 0, len(responses.companies))
 			for _, company := range responses.companies {
 				results = append(results, entitySearchResult{ID: bindingEntityID(company, "entity")})
@@ -92,6 +98,10 @@ func newWikidataPluginWithRecorder(t *testing.T, responses wikidataTestResponses
 			require.NoError(t, json.NewEncoder(w).Encode(entitySearchResponse{Search: results}))
 			return
 		case "wbgetentities":
+			if status := responses.failEntities[request.URL.Query().Get("props")]; status != 0 {
+				w.WriteHeader(status)
+				return
+			}
 			writeEntityDocuments(t, w, responses.companies, responses.claims, responses.entityLabels, request.URL.Query().Get("ids"))
 			return
 		}
@@ -671,7 +681,7 @@ func TestWikidataPlugin_DiscoverEntityIDs_QuerySelfLoopPartialAndNoCache(t *test
 		assert.Equal(t, afterFirst-before, requestCount()-afterFirst, "partial discovery results must not be cached")
 	})
 
-	t.Run("all 3 failing returns error and Run returns nil", func(t *testing.T) {
+	t.Run("all 3 failing returns error and Run propagates error", func(t *testing.T) {
 		plugin, _ := newWikidataPlugin(t, wikidataTestResponses{
 			companies:  []map[string]any{companyResult("Q1", wikidataMatchLabel, "https://acme.example")},
 			failSPARQL: map[string]int{wdPropertySubsidiary: http.StatusBadRequest, wdPropertyParent: http.StatusBadRequest, wdPropertyOwner: http.StatusBadRequest},
@@ -681,9 +691,70 @@ func TestWikidataPlugin_DiscoverEntityIDs_QuerySelfLoopPartialAndNoCache(t *test
 		assert.False(t, partial)
 		assert.Nil(t, ids)
 		findings, runErr := plugin.Run(context.Background(), plugins.Input{OrgName: "Acme Holdings"})
-		assert.NoError(t, runErr)
+		assert.ErrorContains(t, runErr, "all relationship discovery queries failed")
 		assert.Nil(t, findings)
 	})
+}
+
+func TestWikidataPlugin_Run_PropagatesUpstreamErrorsAndReturnsNilOnNoMatch(t *testing.T) {
+	withSearchError := basicWikidataResponses()
+	withSearchError.failSearch = http.StatusBadRequest
+
+	withResolveEntitiesError := basicWikidataResponses()
+	withResolveEntitiesError.failEntities = map[string]int{
+		"labels|aliases|claims": http.StatusBadRequest,
+	}
+
+	withEvidenceEntitiesError := basicWikidataResponses()
+	withEvidenceEntitiesError.failEntities = map[string]int{
+		"labels|claims": http.StatusBadRequest,
+	}
+
+	tests := []struct {
+		name               string
+		responses          wikidataTestResponses
+		wantErrContains    string
+		wantFailedEntityPr string
+	}{
+		{
+			name:            "wbsearchentities HTTP error propagates",
+			responses:       withSearchError,
+			wantErrContains: "unexpected status: 400",
+		},
+		{
+			name:               "wbgetentities resolveCompany HTTP error propagates",
+			responses:          withResolveEntitiesError,
+			wantErrContains:    "unexpected status: 400",
+			wantFailedEntityPr: "labels|aliases|claims",
+		},
+		{
+			name:               "wbgetentities collectEvidence HTTP error propagates",
+			responses:          withEvidenceEntitiesError,
+			wantErrContains:    "unexpected status: 400",
+			wantFailedEntityPr: "labels|claims",
+		},
+		{
+			name:      "empty wbsearchentities returns nil without error",
+			responses: wikidataTestResponses{},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			plugin, recorder := newWikidataPluginWithRecorder(t, tc.responses)
+			findings, err := plugin.Run(context.Background(), plugins.Input{OrgName: "Acme Holdings"})
+			assert.Nil(t, findings)
+			if tc.wantErrContains != "" {
+				assert.ErrorContains(t, err, tc.wantErrContains)
+			} else {
+				require.NoError(t, err)
+				assert.GreaterOrEqual(t, recorder.requestCount(), 1)
+			}
+			if tc.wantFailedEntityPr != "" {
+				assert.NotEmpty(t, recorder.batchesForProps(tc.wantFailedEntityPr))
+			}
+		})
+	}
 }
 
 func TestWikidataPlugin_Run_BatchesEntityFetchesAt25(t *testing.T) {

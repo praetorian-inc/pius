@@ -3,6 +3,7 @@ package domains
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -118,7 +119,7 @@ func (p *WikidataPlugin) Run(ctx context.Context, input plugins.Input) ([]plugin
 	target, err := p.resolveCompany(ctx, orgName, input.Domain)
 	if err != nil {
 		slog.Debug("wikidata: company lookup failed", "org", orgName, "error", err)
-		return nil, nil
+		return nil, fmt.Errorf("wikidata: resolve company %q: %w", orgName, err)
 	}
 	if target.id == "" {
 		slog.Debug("wikidata: no unambiguous company found", "org", orgName)
@@ -128,7 +129,7 @@ func (p *WikidataPlugin) Run(ctx context.Context, input plugins.Input) ([]plugin
 	evidence, err := p.collectEvidence(ctx, target.id)
 	if err != nil {
 		slog.Warn("wikidata: evidence collection failed", "org", orgName, "error", err)
-		return nil, nil
+		return nil, fmt.Errorf("wikidata: collect evidence for %q (%s): %w", orgName, target.id, err)
 	}
 
 	findings := p.buildFindings(orgName, target, evidence)
