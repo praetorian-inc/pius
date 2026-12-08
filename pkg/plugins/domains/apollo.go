@@ -100,26 +100,24 @@ func (p *ApolloPlugin) Run(ctx context.Context, input plugins.Input) ([]plugins.
 // ── Main execution paths ──────────────────────────────────────────────────────
 
 func (p *ApolloPlugin) runDomainEnrich(
-	ctx context.Context,
-	c *cache.APICache,
-	cacheKey, apiKey, orgName, domain string,
+	ctx context.Context, c *cache.APICache, cacheKey, apiKey, orgName, domain string,
 ) ([]plugins.Finding, error) {
 	org, err := p.enrichByDomain(ctx, apiKey, domain)
 	if err != nil {
 		return nil, err
 	}
 
-	findings := p.extractFindings(orgName, org)
 	directJust := fmt.Sprintf("Apollo resolved the organization through the known domain %q", domain)
-	for i := range findings {
-		if findings[i].Data["field"] == "suborganization" {
-			subName, _ := findings[i].Data["suborg"].(string)
-			plugins.AddConfidence(&findings[i], confApolloSuborg, apolloSuborgJustification(domain, orgName, subName, false))
-			continue
-		}
-		plugins.AddConfidence(&findings[i], confApolloDomainEnrich, directJust)
-	}
-
+	findings := buildApolloFindings(orgName, nil, org, apolloScoring{
+		directScore: confApolloDomainEnrich,
+		emailScore:  confApolloDomainEnrich,
+		suborgScore: confApolloSuborg,
+		directJust:  directJust,
+		emailJust:   directJust,
+		suborgJust: func(sub string) string {
+			return fmt.Sprintf("Apollo enrichment for known domain %q returned %s website; subsidiary domains require review", domain, sub)
+		},
+	})
 	if c != nil {
 		c.Set(cacheKey, findings)
 	}
@@ -127,9 +125,7 @@ func (p *ApolloPlugin) runDomainEnrich(
 }
 
 func (p *ApolloPlugin) runOrgNameSearch(
-	ctx context.Context,
-	c *cache.APICache,
-	cacheKey, apiKey, orgName string,
+	ctx context.Context, c *cache.APICache, cacheKey, apiKey, orgName string,
 ) ([]plugins.Finding, error) {
 	searchResp, err := p.searchByOrgName(ctx, apiKey, orgName)
 	if err != nil {
@@ -157,8 +153,7 @@ func (p *ApolloPlugin) runOrgNameSearch(
 }
 
 func (p *ApolloPlugin) followUpEnrich(
-	ctx context.Context,
-	apiKey, orgName, primaryDomain string,
+	ctx context.Context, apiKey, orgName, primaryDomain string,
 ) (*apolloOrg, bool, error) {
 	if primaryDomain == "" {
 		return nil, false, nil
@@ -175,12 +170,8 @@ func (p *ApolloPlugin) followUpEnrich(
 		return nil, false, ctxErr
 	}
 
-	slog.Warn(
-		"apollo: follow-up domain enrichment failed; falling back to search findings",
-		"org", orgName,
-		"domain", primaryDomain,
-		"error", err,
-	)
+	slog.Warn("apollo: follow-up domain enrichment failed; falling back to search findings",
+		"org", orgName, "domain", primaryDomain, "error", err)
 	return nil, true, nil
 }
 
@@ -201,12 +192,6 @@ type apolloOrg struct {
 type apolloSuborg struct {
 	Name       string  `json:"name,omitempty"`
 	WebsiteURL *string `json:"website_url,omitempty"`
-}
-
-type apolloSearchRequest struct {
-	OrganizationName string `json:"q_organization_name"`
-	Page             int    `json:"page"`
-	PerPage          int    `json:"per_page"`
 }
 
 type apolloSearchResponse struct {
@@ -239,18 +224,10 @@ type apolloMatchedOrg struct {
 	blogURLs      []string
 }
 
-func (p *ApolloPlugin) key() string {
-	if p.apiKey != "" {
-		return p.apiKey
-	}
-	return os.Getenv("APOLLO_API_KEY")
-}
+func (p *ApolloPlugin) key() string { return cmp.Or(p.apiKey, os.Getenv("APOLLO_API_KEY")) }
 
 func (p *ApolloPlugin) apolloBaseURL() string {
-	if p.baseURL != "" {
-		return strings.TrimRight(p.baseURL, "/")
-	}
-	return apolloDefaultBaseURL
+	return strings.TrimRight(cmp.Or(p.baseURL, apolloDefaultBaseURL), "/")
 }
 
 func (p *ApolloPlugin) getCache() *cache.APICache {
@@ -293,7 +270,11 @@ func (p *ApolloPlugin) enrichByDomain(ctx context.Context, apiKey, domain string
 }
 
 func (p *ApolloPlugin) searchByOrgName(ctx context.Context, apiKey, orgName string) (*apolloSearchResponse, error) {
-	reqBytes, err := json.Marshal(apolloSearchRequest{
+	reqBytes, err := json.Marshal(struct {
+		OrganizationName string `json:"q_organization_name"`
+		Page             int    `json:"page"`
+		PerPage          int    `json:"per_page"`
+	}{
 		OrganizationName: apolloSearchQuery(orgName),
 		Page:             1,
 		PerPage:          apolloSearchPerPage,
@@ -317,141 +298,108 @@ func (p *ApolloPlugin) searchByOrgName(ctx context.Context, apiKey, orgName stri
 
 // ── Findings extraction ───────────────────────────────────────────────────────
 
-func appendApolloFinding(
-	findings []plugins.Finding,
-	seen map[string]bool,
-	orgName, raw, field string,
-	score int,
-	justification string,
-) []plugins.Finding {
+type apolloScoring struct {
+	directScore, emailScore, suborgScore int
+	directJust, emailJust                string
+	suborgJust                           func(subLabel string) string
+}
+
+type apolloFindingBuilder struct {
+	orgName string
+	seen    map[string]bool
+	out     []plugins.Finding
+}
+
+func (b *apolloFindingBuilder) add(raw, field string, score int, justification, suborg string) {
 	domain := normalizeApolloDomain(raw)
-	if domain == "" || seen[domain] {
-		return findings
+	if domain == "" || b.seen[domain] {
+		return
 	}
-	seen[domain] = true
-	f := plugins.Finding{
-		Type:   plugins.FindingDomain,
-		Value:  domain,
-		Source: "apollo",
-		Data:   map[string]any{"org": orgName, "field": field},
+	b.seen[domain] = true
+	data := map[string]any{"org": b.orgName, "field": field}
+	if suborg != "" {
+		data["suborg"] = suborg
 	}
+	f := plugins.Finding{Type: plugins.FindingDomain, Value: domain, Source: "apollo", Data: data}
 	if justification != "" {
 		plugins.AddConfidence(&f, score, justification)
 	}
-	return append(findings, f)
+	b.out = append(b.out, f)
+}
+
+func (b *apolloFindingBuilder) addPtr(raw *string, field string, score int, justification string) {
+	if raw != nil {
+		b.add(*raw, field, score, justification, "")
+	}
+}
+
+func (b *apolloFindingBuilder) addAll(raws []string, field string, score int, justification string) {
+	for _, raw := range raws {
+		b.add(raw, field, score, justification, "")
+	}
+}
+
+func formatSuborgJust(fn func(string) string, subName string) string {
+	if fn == nil {
+		return ""
+	}
+	if subName != "" {
+		return fn(fmt.Sprintf("suborganization %q", subName))
+	}
+	return fn("suborganization")
+}
+
+func buildApolloFindings(orgName string, match *apolloMatchedOrg, org *apolloOrg, s apolloScoring) []plugins.Finding {
+	b := apolloFindingBuilder{orgName: orgName, seen: make(map[string]bool)}
+	var m apolloMatchedOrg
+	if match != nil {
+		m = *match
+	}
+	var extra apolloOrg
+	if org != nil {
+		extra = *org
+	}
+
+	b.add(m.primaryDomain, "primary_domain", s.directScore, s.directJust, "")
+	b.addPtr(extra.PrimaryDomain, "primary_domain", s.directScore, s.directJust)
+	b.addAll(m.websiteURLs, "website_url", s.directScore, s.directJust)
+	b.addPtr(extra.WebsiteURL, "website_url", s.directScore, s.directJust)
+	b.addAll(m.blogURLs, "blog_url", s.directScore, s.directJust)
+	b.addPtr(extra.BlogURL, "blog_url", s.directScore, s.directJust)
+	b.addAll(extra.PersonnelDomains, "personnel_domain", s.emailScore, s.emailJust)
+	for _, sub := range extra.Suborganizations {
+		if sub.WebsiteURL != nil {
+			subName := strings.TrimSpace(sub.Name)
+			b.add(*sub.WebsiteURL, "suborganization", s.suborgScore, formatSuborgJust(s.suborgJust, subName), subName)
+		}
+	}
+	return b.out
 }
 
 func (p *ApolloPlugin) extractFindings(orgName string, org *apolloOrg) []plugins.Finding {
-	if org == nil {
-		return nil
-	}
-	seen := make(map[string]bool)
-	var findings []plugins.Finding
-
-	if org.PrimaryDomain != nil {
-		findings = appendApolloFinding(findings, seen, orgName, *org.PrimaryDomain, "primary_domain", 0, "")
-	}
-	if org.WebsiteURL != nil {
-		findings = appendApolloFinding(findings, seen, orgName, *org.WebsiteURL, "website_url", 0, "")
-	}
-	if org.BlogURL != nil {
-		findings = appendApolloFinding(findings, seen, orgName, *org.BlogURL, "blog_url", 0, "")
-	}
-	for _, d := range org.PersonnelDomains {
-		findings = appendApolloFinding(findings, seen, orgName, d, "personnel_domain", 0, "")
-	}
-	return appendApolloSuborgFindings(findings, seen, orgName, org.Suborganizations, 0, nil)
-}
-
-func appendApolloSuborgFindings(
-	findings []plugins.Finding,
-	seen map[string]bool,
-	orgName string,
-	suborgs []apolloSuborg,
-	score int,
-	justify func(subName string) string,
-) []plugins.Finding {
-	for _, sub := range suborgs {
-		if sub.WebsiteURL == nil {
-			continue
-		}
-		subName := strings.TrimSpace(sub.Name)
-		var just string
-		if justify != nil {
-			just = justify(subName)
-		}
-		prevLen := len(findings)
-		findings = appendApolloFinding(findings, seen, orgName, *sub.WebsiteURL, "suborganization", score, just)
-		if len(findings) > prevLen && subName != "" {
-			findings[len(findings)-1].Data["suborg"] = subName
-		}
-	}
-	return findings
-}
-
-func apolloSuborgJustification(domain, orgName, subName string, fromOrgSearch bool) string {
-	subLabel := "suborganization"
-	if subName != "" {
-		subLabel = fmt.Sprintf("suborganization %q", subName)
-	}
-	if fromOrgSearch {
-		return fmt.Sprintf(
-			"Apollo follow-up domain enrichment for %q (matched via organization-name search for %q) returned %s website; requires review",
-			domain, orgName, subLabel,
-		)
-	}
-	return fmt.Sprintf(
-		"Apollo enrichment for known domain %q returned %s website; subsidiary domains require review",
-		domain, subLabel,
-	)
+	return buildApolloFindings(orgName, nil, org, apolloScoring{})
 }
 
 func buildOrgSearchFindings(orgName string, match *apolloMatchedOrg, enriched *apolloOrg) []plugins.Finding {
-	seen := make(map[string]bool)
-	var findings []plugins.Finding
-
-	directJust := fmt.Sprintf(
-		"Apollo organization-name search matched %q for query %q without a known domain; organization-name matches require review",
-		cmp.Or(match.name, match.primaryDomain), orgName,
-	)
-	personnelJust := fmt.Sprintf(
-		"Apollo follow-up domain enrichment for %q (matched via organization-name search for %q) returned personnel email domain; requires review",
-		match.primaryDomain, orgName,
-	)
-
-	addDirect := func(raw, field string) {
-		findings = appendApolloFinding(findings, seen, orgName, raw, field, confApolloOrgSearchDirect, directJust)
-	}
-	addDirectPtr := func(raw *string, field string) {
-		if raw != nil {
-			addDirect(*raw, field)
-		}
-	}
-
-	var extra apolloOrg
-	if enriched != nil {
-		extra = *enriched
-	}
-
-	addDirect(match.primaryDomain, "primary_domain")
-	addDirectPtr(extra.PrimaryDomain, "primary_domain")
-	for _, raw := range match.websiteURLs {
-		addDirect(raw, "website_url")
-	}
-	addDirectPtr(extra.WebsiteURL, "website_url")
-	for _, raw := range match.blogURLs {
-		addDirect(raw, "blog_url")
-	}
-	addDirectPtr(extra.BlogURL, "blog_url")
-	for _, raw := range extra.PersonnelDomains {
-		findings = appendApolloFinding(findings, seen, orgName, raw, "personnel_domain", confApolloOrgSearchEmail, personnelJust)
-	}
-	return appendApolloSuborgFindings(
-		findings, seen, orgName, extra.Suborganizations, confApolloSuborg,
-		func(subName string) string {
-			return apolloSuborgJustification(match.primaryDomain, orgName, subName, true)
+	return buildApolloFindings(orgName, match, enriched, apolloScoring{
+		directScore: confApolloOrgSearchDirect,
+		emailScore:  confApolloOrgSearchEmail,
+		suborgScore: confApolloSuborg,
+		directJust: fmt.Sprintf(
+			"Apollo organization-name search matched %q for query %q without a known domain; organization-name matches require review",
+			cmp.Or(match.name, match.primaryDomain), orgName,
+		),
+		emailJust: fmt.Sprintf(
+			"Apollo follow-up domain enrichment for %q (matched via organization-name search for %q) returned personnel email domain; requires review",
+			match.primaryDomain, orgName,
+		),
+		suborgJust: func(sub string) string {
+			return fmt.Sprintf(
+				"Apollo follow-up domain enrichment for %q (matched via organization-name search for %q) returned %s website; requires review",
+				match.primaryDomain, orgName, sub,
+			)
 		},
-	)
+	})
 }
 
 // ── Org-name matching and deduplication ───────────────────────────────────────
@@ -486,16 +434,7 @@ func apolloSearchQuery(orgName string) string {
 }
 
 func apolloOrgNameMatches(queryTokens []string, candidateName string) bool {
-	if len(queryTokens) == 0 {
-		return false
-	}
-	candTokens := gleifBrandTokens(candidateName)
-	return len(candTokens) > 0 && slices.Equal(queryTokens, candTokens)
-}
-
-func apolloCandidateMatches(queryTokens []string, candidateName, primaryDomain string) bool {
-	return apolloOrgNameMatches(queryTokens, candidateName) ||
-		apolloDomainLabelMatches(queryTokens, primaryDomain)
+	return len(queryTokens) > 0 && slices.Equal(queryTokens, gleifBrandTokens(candidateName))
 }
 
 // apolloDomainLabelMatches rescues post-acquisition rebrands (e.g. query
@@ -532,14 +471,23 @@ func selectUniqueApolloOrg(orgName string, resp *apolloSearchResponse) (*apolloM
 		return nil, false
 	}
 
-	dedup := apolloCandidateSet{
-		byOrgID:  make(map[string]*apolloMatchedOrg),
-		byDomain: make(map[string]*apolloMatchedOrg),
+	var candidates []*apolloMatchedOrg
+	for _, group := range []struct {
+		records   []apolloSearchOrg
+		isAccount bool
+	}{
+		{resp.Organizations, false},
+		{resp.Accounts, true},
+	} {
+		for _, rec := range group.records {
+			incoming := parseApolloSearchOrg(rec, group.isAccount)
+			if apolloOrgNameMatches(queryTokens, incoming.name) || apolloDomainLabelMatches(queryTokens, incoming.primaryDomain) {
+				candidates = mergeApolloCandidate(candidates, incoming)
+			}
+		}
 	}
-	dedup.addMatching(queryTokens, resp.Organizations, false)
-	dedup.addMatching(queryTokens, resp.Accounts, true)
 
-	candidates := slices.DeleteFunc(dedup.candidates, func(c *apolloMatchedOrg) bool {
+	candidates = slices.DeleteFunc(candidates, func(c *apolloMatchedOrg) bool {
 		return !c.hasDomains()
 	})
 	if len(candidates) != 1 {
@@ -548,51 +496,44 @@ func selectUniqueApolloOrg(orgName string, resp *apolloSearchResponse) (*apolloM
 	return candidates[0], true
 }
 
-type apolloCandidateSet struct {
-	candidates []*apolloMatchedOrg
-	byOrgID    map[string]*apolloMatchedOrg
-	byDomain   map[string]*apolloMatchedOrg
+// canMergeApolloOrg reports whether a and b represent the same organization:
+// non-empty primary domains must match (conflicting domains never merge even
+// under the same orgID); otherwise they must share a non-empty orgID.
+func canMergeApolloOrg(a, b *apolloMatchedOrg) bool {
+	if a.primaryDomain != "" && b.primaryDomain != "" {
+		return a.primaryDomain == b.primaryDomain
+	}
+	return a.orgID != "" && a.orgID == b.orgID
 }
 
-func (s *apolloCandidateSet) addMatching(queryTokens []string, records []apolloSearchOrg, isAccount bool) {
-	for _, rec := range records {
-		incoming := parseApolloSearchOrg(rec, isAccount)
-		if apolloCandidateMatches(queryTokens, incoming.name, incoming.primaryDomain) {
-			s.add(incoming)
+// mergeApolloCandidate folds incoming into matching candidates in place,
+// collapsing transitive bridges (e.g. an orgID-only stub linked to a
+// domain-only account by a third record) while keeping conflicting primary
+// domains distinct so callers fail closed.
+func mergeApolloCandidate(candidates []*apolloMatchedOrg, incoming *apolloMatchedOrg) []*apolloMatchedOrg {
+	var target *apolloMatchedOrg
+	out := candidates[:0]
+	for _, existing := range candidates {
+		if !canMergeApolloOrg(existing, incoming) {
+			out = append(out, existing)
+			continue
 		}
-	}
-}
-
-func (s *apolloCandidateSet) add(incoming *apolloMatchedOrg) {
-	orgID := incoming.orgID
-	primaryDomain := incoming.primaryDomain
-
-	if orgID != "" {
-		if existing, ok := s.byOrgID[orgID]; ok {
-			s.mergeByOrgID(existing, incoming)
-			return
-		}
-	}
-	if primaryDomain != "" {
-		if existing, ok := s.byDomain[primaryDomain]; ok {
+		if target == nil {
 			existing.mergeFrom(incoming)
-			if orgID != "" {
-				existing.orgID = cmp.Or(existing.orgID, orgID)
-				if _, exists := s.byOrgID[orgID]; !exists {
-					s.byOrgID[orgID] = existing
-				}
-			}
-			return
+			target = existing
+			out = append(out, existing)
+			continue
 		}
+		if canMergeApolloOrg(target, existing) {
+			target.mergeFrom(existing)
+			continue
+		}
+		out = append(out, existing)
 	}
-
-	s.candidates = append(s.candidates, incoming)
-	if orgID != "" {
-		s.byOrgID[orgID] = incoming
+	if target == nil {
+		out = append(out, incoming)
 	}
-	if primaryDomain != "" {
-		s.byDomain[primaryDomain] = incoming
-	}
+	return out
 }
 
 func normalizeApolloDomainPtr(raw *string) string {
@@ -625,37 +566,10 @@ func (c *apolloMatchedOrg) hasDomains() bool {
 	return c.primaryDomain != "" || len(c.websiteURLs) > 0 || len(c.blogURLs) > 0
 }
 
-func (s *apolloCandidateSet) mergeByOrgID(existing, incoming *apolloMatchedOrg) {
-	if existing.primaryDomain != "" && incoming.primaryDomain != "" && existing.primaryDomain != incoming.primaryDomain {
-		// Conflicting primary domains under the same ID: keep distinct so caller fails closed.
-		s.candidates = append(s.candidates, incoming)
-		return
-	}
-
-	existing.mergeFrom(incoming)
-	if existing.primaryDomain != "" || incoming.primaryDomain == "" {
-		return
-	}
-
-	existing.primaryDomain = incoming.primaryDomain
-	other, exists := s.byDomain[incoming.primaryDomain]
-	if !exists || other == existing {
-		s.byDomain[incoming.primaryDomain] = existing
-		return
-	}
-
-	existing.mergeFrom(other)
-	s.byDomain[incoming.primaryDomain] = existing
-	for id, ptr := range s.byOrgID {
-		if ptr == other {
-			s.byOrgID[id] = existing
-		}
-	}
-	s.candidates = slices.DeleteFunc(s.candidates, func(c *apolloMatchedOrg) bool { return c == other })
-}
-
 func (c *apolloMatchedOrg) mergeFrom(other *apolloMatchedOrg) {
+	c.orgID = cmp.Or(c.orgID, other.orgID)
 	c.name = cmp.Or(c.name, other.name)
+	c.primaryDomain = cmp.Or(c.primaryDomain, other.primaryDomain)
 	c.websiteURLs = append(c.websiteURLs, other.websiteURLs...)
 	c.blogURLs = append(c.blogURLs, other.blogURLs...)
 }
@@ -681,38 +595,36 @@ func decodeApolloObject(body []byte, apiKey string, dst any) error {
 	return nil
 }
 
+var apolloErrorHints = []string{"invalid access credentials", "insufficient credits", "invalid api key"}
+
 func checkApolloErrorEnvelope(env apolloErrorEnvelope, apiKey string) error {
-	sanitize := func(s string) string {
-		return client.SanitizeErrorText(s, apolloMaxErrorMessageBytes, apiKey)
-	}
-	errMsg := parseApolloErrorField(env.Error)
-	code := sanitize(env.ErrorCode)
-
-	if errMsg != "" {
-		safeMsg := sanitize(errMsg)
+	msg := parseApolloErrorField(env.Error)
+	code := client.SanitizeErrorText(env.ErrorCode, apolloMaxErrorMessageBytes, apiKey)
+	if msg == "" {
 		if code != "" {
-			return fmt.Errorf("apollo: API error (%s): %s", code, safeMsg)
+			msg = cmp.Or(strings.TrimSpace(env.Message), strings.TrimSpace(env.Detail))
+		} else if msg = matchApolloErrorHint(env.Message, env.Detail); msg == "" {
+			return nil
 		}
-		return fmt.Errorf("apollo: API error: %s", safeMsg)
 	}
-
+	safeMsg := client.SanitizeErrorText(msg, apolloMaxErrorMessageBytes, apiKey)
 	if code != "" {
-		detail := sanitize(cmp.Or(strings.TrimSpace(env.Message), strings.TrimSpace(env.Detail)))
-		if detail != "" {
-			return fmt.Errorf("apollo: API error (%s): %s", code, detail)
+		if safeMsg != "" {
+			return fmt.Errorf("apollo: API error (%s): %s", code, safeMsg)
 		}
 		return fmt.Errorf("apollo: API error (%s)", code)
 	}
+	return fmt.Errorf("apollo: API error: %s", safeMsg)
+}
 
-	for _, field := range []string{env.Message, env.Detail} {
-		lower := strings.ToLower(field)
-		if strings.Contains(lower, "invalid access credentials") ||
-			strings.Contains(lower, "insufficient credits") ||
-			strings.Contains(lower, "invalid api key") {
-			return fmt.Errorf("apollo: API error: %s", sanitize(field))
+func matchApolloErrorHint(fields ...string) string {
+	for _, f := range fields {
+		lower := strings.ToLower(f)
+		if slices.ContainsFunc(apolloErrorHints, func(h string) bool { return strings.Contains(lower, h) }) {
+			return f
 		}
 	}
-	return nil
+	return ""
 }
 
 func parseApolloErrorField(raw json.RawMessage) string {
