@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -735,4 +736,166 @@ func TestClient_Get_StripsControlCharactersAndInvalidUTF8(t *testing.T) {
 		assert.NotContains(t, errMsg, ctrl)
 	}
 	assert.Contains(t, errMsg, "detail")
+}
+
+func TestSanitizeErrorText(t *testing.T) {
+	const (
+		specialSecret = "my secret+key/123=abc"
+		spaceSecret   = "my secret token"
+		straddleKey   = "secret-apollo-99999"
+	)
+	longASCII := strings.Repeat("a", 400)
+
+	tests := []struct {
+		name       string
+		input      string
+		maxBytes   int
+		secrets    []string
+		want       string
+		contains   []string
+		notContain []string
+	}{
+		{
+			name:       "collapses_whitespace_control_chars_and_invalid_utf8",
+			input:      "bad\t\n  \x1b[31m\x00\x07\x08\x7f \xff\xfe  detail\r\n",
+			maxBytes:   256,
+			want:       "bad [31m detail",
+			notContain: []string{"\x1b", "\x00", "\x07", "\x08", "\x7f", "\n", "\t", "\r"},
+		},
+		{
+			name:       "redacts_raw_secret",
+			input:      "rejected key " + specialSecret + " here",
+			maxBytes:   256,
+			secrets:    []string{specialSecret},
+			want:       "rejected key REDACTED here",
+			contains:   []string{"REDACTED"},
+			notContain: []string{specialSecret},
+		},
+		{
+			name:       "redacts_whitespace_collapsed_secret",
+			input:      "rejected my\n  secret   token now",
+			maxBytes:   256,
+			secrets:    []string{"my   secret\ttoken"},
+			want:       "rejected REDACTED now",
+			contains:   []string{"REDACTED"},
+			notContain: []string{"my secret token"},
+		},
+		{
+			name:       "redacts_url_escaped_plus_secret",
+			input:      "err: " + url.QueryEscape(specialSecret) + " end",
+			maxBytes:   256,
+			secrets:    []string{specialSecret},
+			want:       "err: REDACTED end",
+			contains:   []string{"REDACTED"},
+			notContain: []string{specialSecret, url.QueryEscape(specialSecret)},
+		},
+		{
+			name:       "redacts_percent20_escaped_secret",
+			input:      "err: " + strings.ReplaceAll(url.QueryEscape(spaceSecret), "+", "%20") + " end",
+			maxBytes:   256,
+			secrets:    []string{spaceSecret},
+			want:       "err: REDACTED end",
+			contains:   []string{"REDACTED"},
+			notContain: []string{spaceSecret, "my%20secret%20token"},
+		},
+		{
+			name:       "redacts_short_secret_under_min_secret_len",
+			input:      "invalid key abc123 rejected",
+			maxBytes:   256,
+			secrets:    []string{"abc123"},
+			want:       "invalid key REDACTED rejected",
+			contains:   []string{"REDACTED"},
+			notContain: []string{"abc123"},
+		},
+		{
+			name:       "redacts_nested_overlapping_secrets_longest_first",
+			input:      "auth failed for 12345678:SUPER_SECRET and 12345678",
+			maxBytes:   256,
+			secrets:    []string{"12345678", "12345678:SUPER_SECRET"},
+			want:       "auth failed for REDACTED and REDACTED",
+			contains:   []string{"REDACTED"},
+			notContain: []string{"SUPER_SECRET", ":SUPER_SECRET", "12345678"},
+		},
+		{
+			name:       "truncates_utf8_safely_at_2_byte_rune_boundary",
+			input:      strings.Repeat("a", 15) + "é" + "tail",
+			maxBytes:   16,
+			want:       strings.Repeat("a", 15),
+			notContain: []string{"tail"},
+		},
+		{
+			name:       "truncates_utf8_safely_at_3_byte_rune_boundary",
+			input:      strings.Repeat("a", 15) + "€" + "tail",
+			maxBytes:   16,
+			want:       strings.Repeat("a", 15),
+			notContain: []string{"tail"},
+		},
+		{
+			name:       "truncates_utf8_safely_at_4_byte_rune_boundary",
+			input:      strings.Repeat("a", 14) + "🔑" + "tail",
+			maxBytes:   16,
+			want:       strings.Repeat("a", 14),
+			notContain: []string{"tail"},
+		},
+		{
+			name:       "redacts_secret_straddling_max_bytes_before_truncation",
+			input:      strings.Repeat("x", 20) + straddleKey + " tail",
+			maxBytes:   24,
+			secrets:    []string{straddleKey},
+			want:       strings.Repeat("x", 20) + "REDA",
+			notContain: []string{straddleKey, "secret", "tail"},
+		},
+		{
+			name:     "max_bytes_zero_disables_truncation",
+			input:    longASCII,
+			maxBytes: 0,
+			want:     longASCII,
+		},
+		{
+			name:     "max_bytes_negative_disables_truncation",
+			input:    longASCII,
+			maxBytes: -1,
+			want:     longASCII,
+		},
+		{
+			name:     "empty_input_returns_empty",
+			input:    "",
+			maxBytes: 256,
+			secrets:  []string{"some-secret"},
+			want:     "",
+		},
+		{
+			name:     "whitespace_and_control_only_input_returns_empty",
+			input:    " \t\n\r\x00\x1b ",
+			maxBytes: 256,
+			secrets:  []string{"some-secret"},
+			want:     "",
+		},
+		{
+			name:       "ignores_empty_and_whitespace_secrets",
+			input:      "plain error message",
+			maxBytes:   256,
+			secrets:    []string{"", "   ", "\t\n"},
+			want:       "plain error message",
+			notContain: []string{"REDACTED"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := client.SanitizeErrorText(tc.input, tc.maxBytes, tc.secrets...)
+
+			assert.True(t, utf8.ValidString(got), "sanitized error text must be valid UTF-8")
+			if tc.maxBytes > 0 {
+				assert.LessOrEqual(t, len(got), tc.maxBytes)
+			}
+			assert.Equal(t, tc.want, got)
+			for _, sub := range tc.contains {
+				assert.Contains(t, got, sub)
+			}
+			for _, sub := range tc.notContain {
+				assert.NotContains(t, got, sub)
+			}
+		})
+	}
 }

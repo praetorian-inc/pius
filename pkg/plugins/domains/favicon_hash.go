@@ -272,11 +272,12 @@ func parseFOFAResponse(body []byte, hash int32, input plugins.Input, findings fa
 }
 
 // normalizeFaviconHost normalizes a hostname from scanner results:
-// strips scheme/path (FOFA hosts may include them), lowercases, removes trailing dots.
+// strips scheme/path (FOFA hosts may include them), lowercases, removes trailing dots,
+// and preserves host-exact prefixes such as www.
 func normalizeFaviconHost(d string) string {
 	d = strings.TrimSpace(d)
 	// Strip scheme if present (FOFA hosts may include it)
-	d = stripScheme(d)
+	d = extractPlausibleHost(d)
 	return normalizeDomain(d)
 }
 
