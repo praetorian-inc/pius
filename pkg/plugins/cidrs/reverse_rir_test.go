@@ -155,6 +155,28 @@ func TestARINNamePattern(t *testing.T) {
 		{name: "single space", org: "Acme Corp", want: "*Acme*Corp*"},
 		{name: "mixed whitespace", org: "  Acme\t Corp\nHoldings  ", want: "*Acme*Corp*Holdings*"},
 		{name: "escapes each token", org: "Acme / Holdings", want: "*Acme*%2F*Holdings*"},
+		// Punctuated repro cases
+		{name: "ampersand with comma and period", org: "AT&T, Inc.", want: "*AT&T*Inc*"},
+		{name: "uppercase with comma and period", org: "STERICYCLE, INC.", want: "*STERICYCLE*INC*"},
+		{name: "multi-word with comma and period", org: "Micron Technology, Inc.", want: "*Micron*Technology*Inc*"},
+		{name: "trailing period without comma", org: "Walmart Inc.", want: "*Walmart*Inc*"},
+		{name: "comma with space", org: "Becton, Dickinson and Company", want: "*Becton*Dickinson*and*Company*"},
+		{name: "comma without space", org: "Becton,Dickinson", want: "*Becton*Dickinson*"},
+		{name: "quoted name with comma and period", org: "\"Acme\", Inc.", want: "*Acme*Inc*"},
+		{name: "wrapping and separator punctuation", org: "(Acme); [Holdings]:", want: "*Acme*Holdings*"},
+		// Internal-character and legal-suffix preservation
+		{name: "preserves internal ampersand", org: "S&P Global", want: "*S&P*Global*"},
+		{name: "preserves internal hyphen", org: "Coca-Cola Company", want: "*Coca-Cola*Company*"},
+		{name: "escapes internal slash", org: "Acme/Holdings", want: "*Acme%2FHoldings*"},
+		{name: "preserves internal period strips trailing period", org: "U.S. Bancorp", want: "*U.S*Bancorp*"},
+		{name: "preserves legal suffix", org: "Fox Corporation", want: "*Fox*Corporation*"},
+		// Empty and non-alphanumeric inputs
+		{name: "empty input", org: "", want: ""},
+		{name: "whitespace only", org: "   ", want: ""},
+		{name: "commas and period only", org: ",,,.", want: ""},
+		{name: "asterisks only", org: "***", want: ""},
+		{name: "hyphens only", org: "---", want: ""},
+		{name: "quotes only", org: "\"\"", want: ""},
 	}
 
 	for _, tt := range tests {
@@ -185,6 +207,55 @@ func TestReverseRIRPlugin_ARINRequestUsesWhitespaceTolerantPattern(t *testing.T)
 
 	require.Len(t, findings, 2)
 	assert.Equal(t, "https://whois.arin.net/rest/orgs;name=*Acme*Corp*", transport.url)
+}
+
+func TestReverseRIRPlugin_ARINRequestStripsPunctuationAndPreservesQueriedOrg(t *testing.T) {
+	const queriedOrg = "AT&T, Inc."
+	c, transport := newStubClient([]byte(`{"orgs":{"orgRef":{"@handle":"ATT-ARIN","@name":"AT&T Services, Inc."}}}`))
+	plugin := &ReverseRIRPlugin{client: c}
+
+	findings := plugin.queryArinEntity(context.Background(), arinOrganizations, queriedOrg)
+
+	assert.Equal(t, "https://whois.arin.net/rest/orgs;name=*AT&T*Inc*", transport.url)
+	require.Len(t, findings, 2)
+
+	finding := findings[0]
+	result := findings[1]
+	assert.Equal(t, plugins.FindingRIRResult, result.Type)
+	assert.Equal(t, queriedOrg, result.Data["queriedOrganization"])
+	require.Len(t, finding.Confidences, 2)
+	assert.Equal(t,
+		`ARIN orgs database returned organization handle "ATT-ARIN" for organization search "AT&T, Inc."`,
+		finding.Confidences[0].Justification)
+	assert.Equal(t,
+		`RIR organization name "AT&T Services, Inc." matches the queried organization "AT&T, Inc."`,
+		finding.Confidences[1].Justification)
+	assert.Equal(t, finding.Confidences, result.Confidences)
+}
+
+func TestReverseRIRPlugin_ARINSkipsEmptyOrNonAlphanumericPattern(t *testing.T) {
+	tests := []struct {
+		name string
+		org  string
+	}{
+		{name: "empty input", org: ""},
+		{name: "whitespace only", org: "   "},
+		{name: "commas and period only", org: ",,,."},
+		{name: "asterisks only", org: "***"},
+		{name: "hyphens only", org: "---"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, transport := newStubClient([]byte(`{"orgs":{"orgRef":{"@handle":"ACME-ARIN"}}}`))
+			plugin := &ReverseRIRPlugin{client: c}
+
+			findings := plugin.queryArinEntity(context.Background(), arinOrganizations, tt.org)
+
+			assert.Nil(t, findings)
+			assert.Empty(t, transport.url, "expected zero HTTP requests for %q", tt.org)
+		})
+	}
 }
 
 // A handle a phase-two plugin could not act on must not leave this plugin at
