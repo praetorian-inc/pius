@@ -201,9 +201,7 @@ func (p *GLEIFPlugin) enrichParents(ctx context.Context, primary *leiRecord, out
 	var parents []gleifParent
 	var directLEI, directParentName string
 
-	// A broken chain (direct-parent reporting exception) still has an ultimate
-	// parent, and /direct-parent-relationship would 404 for it. The ultimate
-	// lookup also runs on a direct link alone, as it always has.
+	// A broken chain (direct-parent reporting exception) still has an ultimate parent; the direct lookup would 404.
 	if hasRelationshipRecord(primary.Relationships.DirectParent) {
 		lei, err := p.getDirectParent(ctx, primary.ID)
 		if err != nil {
@@ -229,12 +227,7 @@ func (p *GLEIFPlugin) enrichParents(ctx context.Context, primary *leiRecord, out
 	return parents, directParentName
 }
 
-// inheritUltimateParent covers a holding whose own record reports no parent
-// while a subsidiary's record names a later acquirer (STERICYCLE, INC. reports
-// exceptions; STERICYCLE, ULC lists WASTE MANAGEMENT, INC.). It uses the skipped
-// subsidiary candidate's ultimate parent only when primary records no parent
-// and the registry already listed that subsidiary under primary, so a mere
-// brand-name coincidence never attaches an unrelated owner. Best-effort.
+// inheritUltimateParent emits an acquirer recorded only on a subsidiary GLEIF lists under primary (STERICYCLE, ULC -> WASTE MANAGEMENT).
 func (p *GLEIFPlugin) inheritUltimateParent(ctx context.Context, primary, subsidiary *leiRecord, out *gleifResults) []gleifParent {
 	if subsidiary == nil || hasParent(primary) {
 		return nil
@@ -640,14 +633,7 @@ func isNotFound(err error) bool {
 	return err != nil && strings.Contains(err.Error(), fmt.Sprintf("status %d", http.StatusNotFound))
 }
 
-// resolveEntity resolves a company name to the GLEIF entity to root the
-// hierarchy at. Among ACTIVE candidates with a parent or children it prefers,
-// in fuzzycompletions order: an exact legal-name match of the top candidate
-// when the input carries a legal suffix, then an ultimate holding, then an
-// intermediate holding (both brand-prefixed with children), then the first
-// remaining candidate. Returns the record, its 0-based candidate index, and
-// the first brand-prefixed candidate with an ultimate-parent link (for
-// inheritUltimateParent).
+// resolveEntity picks the root (exact legal-name match > ultimate holding > intermediate holding > first linked candidate) and a branded subsidiary for inheritUltimateParent.
 func (p *GLEIFPlugin) resolveEntity(ctx context.Context, name string) (*leiRecord, int, *leiRecord, error) {
 	leis, err := p.fuzzyResolve(ctx, name)
 	if err != nil {
@@ -720,8 +706,7 @@ func (p *GLEIFPlugin) resolveEntity(ctx context.Context, name string) (*leiRecor
 	return fallback, fallbackRank, subsidiary, nil
 }
 
-// hasLegalSuffix reports whether name ends in a legal form ("AG", "Oy", "A/S", "N.V."),
-// i.e. names one legal entity rather than a bare brand.
+// hasLegalSuffix reports whether name ends in a legal form ("AG", "A/S", "N.V."), i.e. names one entity, not a brand.
 func hasLegalSuffix(name string) bool {
 	fields := strings.Fields(strings.ToLower(name))
 	if len(fields) < 2 {
