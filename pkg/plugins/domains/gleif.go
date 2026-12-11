@@ -73,8 +73,7 @@ const (
 	// ConfidenceLow; the comparison that matters is the sibling band.
 	unlinkedBrandScore = 20
 
-	// otherNameScore keeps a previous or trading name reviewable at either
-	// resolution rank: 15+35=50 and 10+35=45, both below ConfidenceHigh.
+	// otherNameScore keeps other names reviewable: 15+35=50 and 10+35=45, both below ConfidenceHigh.
 	otherNameScore = 35
 )
 
@@ -464,9 +463,7 @@ func unlinkedJustification(name, brand, reason string) string {
 	return justification
 }
 
-// otherNamePreseeds emits previous and trading names of the active primary and
-// its direct subsidiaries. It runs after every legal-name pass, so a legal name
-// wins a collision and leiSet in earlier passes never sees these findings.
+// otherNamePreseeds runs after every legal-name pass, so a colliding legal name always wins.
 func (p *GLEIFPlugin) otherNamePreseeds(out *gleifResults) []plugins.Finding {
 	seen := map[string]struct{}{normalizeGLEIFName(p.orgName): {}}
 	for _, finding := range out.findings {
