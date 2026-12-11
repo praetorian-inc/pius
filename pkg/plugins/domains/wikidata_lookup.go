@@ -3,9 +3,12 @@ package domains
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -15,6 +18,7 @@ import (
 
 	"github.com/praetorian-inc/pius/pkg/lib/strutil"
 	whoisdata "github.com/praetorian-inc/pius/pkg/whois/data"
+	"golang.org/x/net/publicsuffix"
 	"golang.org/x/text/cases"
 	"golang.org/x/text/language"
 )
@@ -181,59 +185,89 @@ func companyNamesMatch(values, variants []string) bool {
 }
 
 func websiteMatchesDomain(rawURL, knownDomain string) bool {
-	return knownDomain != "" && extractDomainFromURL(rawURL) == normalizeKnownDomain(knownDomain)
+	known := normalizeKnownDomain(knownDomain)
+	return known != "" && extractDomainFromURL(rawURL) == known
 }
 
 func normalizeKnownDomain(domain string) string {
-	domain = strings.ToLower(strings.TrimSpace(domain))
-	domain = strings.TrimPrefix(domain, "www.")
-	return strings.TrimSuffix(domain, ".")
+	domain = strings.TrimSpace(domain)
+	if len(domain) >= len("www.") && strings.EqualFold(domain[:len("www.")], "www.") {
+		domain = domain[len("www."):]
+	}
+	ascii, err := canonicalizeDomain(domain)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSuffix(ascii, ".")
 }
 
 func (p *WikidataPlugin) discoverEntityIDs(
 	ctx context.Context,
 	targetID string,
-) ([]string, error) {
+) ([]string, error, error) {
+	properties := []string{wdPropertySubsidiary, wdPropertyParent, wdPropertyOwner}
 	entityIDs := []string{}
-	failedQueries := 0
-	for _, property := range []string{wdPropertySubsidiary, wdPropertyParent} {
+	var queryErrs []error
+	for _, property := range properties {
 		query := discoveryQuery(targetID, property)
 		if query == "" {
-			return nil, fmt.Errorf("invalid Wikidata entity ID %q", targetID)
+			return nil, nil, fmt.Errorf("invalid Wikidata entity ID %q", targetID)
 		}
 		bindings, err := executeSPARQL[discoveryBinding](p, ctx, query)
 		if err != nil {
-			failedQueries++
+			queryErrs = append(queryErrs, fmt.Errorf("%s: %w", property, err))
 			slog.Debug("wikidata: relationship discovery failed", "property", property, "error", err)
 			continue
 		}
 		entityIDs = append(entityIDs, discoveredEntityIDs(bindings)...)
 	}
-	if failedQueries == 2 {
-		return nil, fmt.Errorf("all relationship discovery queries failed")
+	if len(queryErrs) == len(properties) {
+		return nil, nil, fmt.Errorf("all relationship discovery queries failed: %w", errors.Join(queryErrs...))
 	}
+	entityIDs = slices.DeleteFunc(entityIDs, func(entityID string) bool {
+		return entityID == targetID
+	})
 	slices.Sort(entityIDs)
-	return strutil.Unique(entityIDs), nil
+	return strutil.Unique(entityIDs), errors.Join(queryErrs...), nil
 }
 
 func discoveryQuery(targetID, property string) string {
 	if !isWikidataEntityID(targetID) {
 		return ""
 	}
-	if property == wdPropertyParent {
+	switch property {
+	case wdPropertySubsidiary:
+		return fmt.Sprintf(`
+SELECT DISTINCT ?entity WHERE {
+  wd:%s wdt:%s ?entity .
+}
+LIMIT %d
+`, targetID, wdPropertySubsidiary, wikidataMaxCandidates)
+	case wdPropertyParent:
 		return fmt.Sprintf(`
 SELECT DISTINCT ?entity WHERE {
   ?entity wdt:%s wd:%s .
 }
 LIMIT %d
 `, wdPropertyParent, targetID, wikidataMaxCandidates)
-	}
-	return fmt.Sprintf(`
+	case wdPropertyOwner:
+		return fmt.Sprintf(`
 SELECT DISTINCT ?entity WHERE {
-  wd:%s wdt:%s ?entity .
+  ?entity p:%s ?stmt .
+  ?stmt a wikibase:BestRank ;
+        ps:%s wd:%s .
+  ?entity wdt:%s ?website .
+  FILTER(?entity != wd:%s)
+  FILTER NOT EXISTS {
+    ?stmt pq:%s ?end .
+    FILTER(?end < NOW())
+  }
 }
 LIMIT %d
-`, targetID, wdPropertySubsidiary, wikidataMaxCandidates)
+`, wdPropertyOwner, wdPropertyOwner, targetID, wdPropertyOfficialWebsite, targetID, wdPropertyEndTime, wikidataMaxCandidates)
+	default:
+		return ""
+	}
 }
 
 func discoveredEntityIDs(bindings []discoveryBinding) []string {
@@ -285,38 +319,15 @@ func (p *WikidataPlugin) entityEndpoint() string {
 	return wikidataEntityEndpoint
 }
 
-func relatedEntityIDs(
-	documents map[string]entityDocument,
-	candidateIDs []string,
-	targetID string,
-) []string {
-	related := []string{}
-	for _, candidateID := range candidateIDs {
-		document, ok := documents[candidateID]
-		if !ok {
-			continue
-		}
-		for _, property := range []string{wdPropertyParent, wdPropertyOwner} {
-			for _, statement := range document.Claims[property] {
-				entityID := statementEntityID(statement)
-				if entityID != "" && entityID != targetID {
-					related = append(related, entityID)
-				}
-			}
+func extractTargetRootDomains(document entityDocument, now time.Time) map[string]struct{} {
+	websites := bestWebsitesByDomain(websiteClaimsFromDocument(document), now)
+	roots := make(map[string]struct{}, len(websites))
+	for _, website := range websites {
+		if root := registeredRootDomain(website.domain); root != "" {
+			roots[root] = struct{}{}
 		}
 	}
-	slices.Sort(related)
-	return strutil.Unique(related)
-}
-
-func missingEntityIDs(documents map[string]entityDocument, entityIDs []string) []string {
-	missing := make([]string, 0, len(entityIDs))
-	for _, entityID := range entityIDs {
-		if _, ok := documents[entityID]; !ok {
-			missing = append(missing, entityID)
-		}
-	}
-	return missing
+	return roots
 }
 
 func buildEntityEvidence(
@@ -360,7 +371,7 @@ func addCandidateClaims(
 	documents map[string]entityDocument,
 ) {
 	document := documents[entity.id]
-	for _, statement := range document.Claims[wdPropertyParent] {
+	for _, statement := range bestRankStatements(document.Claims[wdPropertyParent]) {
 		parentID := statementEntityID(statement)
 		claim := affiliationClaim{
 			datedClaim: datedClaimFromStatement(statement),
@@ -377,36 +388,124 @@ func addCandidateClaims(
 		}
 	}
 
-	for _, statement := range document.Claims[wdPropertyOwner] {
+	for _, statement := range bestRankStatements(document.Claims[wdPropertyOwner]) {
 		ownerID := statementEntityID(statement)
-		entity.affiliations = append(entity.affiliations, affiliationClaim{
+		claim := affiliationClaim{
 			datedClaim: datedClaimFromStatement(statement),
 			property:   wdPropertyOwner,
 			entityID:   ownerID,
 			name:       entityName(documents[ownerID], ownerID),
-		})
+		}
+		entity.affiliations = append(entity.affiliations, claim)
+		if ownerID == targetID {
+			entity.relationships = append(entity.relationships, relationshipClaim{
+				datedClaim: claim.datedClaim,
+				property:   wdPropertyOwner,
+				proportion: statementQualifierProportion(statement),
+			})
+		}
 	}
 
+	entity.instanceTypes = instanceTypeIDs(document.Claims[wdPropertyInstanceOf])
+	entity.websites = append(entity.websites, websiteClaimsFromDocument(document)...)
+}
+
+func bestRankStatements(statements []entityStatement) []entityStatement {
+	preferred := make([]entityStatement, 0, len(statements))
+	normal := make([]entityStatement, 0, len(statements))
+	for _, statement := range statements {
+		if isDeprecatedRank(statement.Rank) {
+			continue
+		}
+		if isPreferredRank(statement.Rank) {
+			preferred = append(preferred, statement)
+			continue
+		}
+		normal = append(normal, statement)
+	}
+	if len(preferred) > 0 {
+		return preferred
+	}
+	return normal
+}
+
+func isDeprecatedRank(rank string) bool {
+	return rank == "deprecated" || strings.HasSuffix(rank, "DeprecatedRank")
+}
+
+func isPreferredRank(rank string) bool {
+	return rank == "preferred" || strings.HasSuffix(rank, "PreferredRank")
+}
+
+func instanceTypeIDs(statements []entityStatement) []string {
+	types := make([]string, 0, len(statements))
+	for _, statement := range statements {
+		if isDeprecatedRank(statement.Rank) {
+			continue
+		}
+		if instanceID := statementEntityID(statement); instanceID != "" {
+			types = append(types, instanceID)
+		}
+	}
+	return strutil.Unique(types)
+}
+
+func websiteClaimsFromDocument(document entityDocument) []websiteClaim {
+	websites := make([]websiteClaim, 0, len(document.Claims[wdPropertyOfficialWebsite]))
 	for _, statement := range document.Claims[wdPropertyOfficialWebsite] {
 		website := statementStringValue(statement)
 		if domain := extractDomainFromURL(website); domain != "" {
-			entity.websites = append(entity.websites, websiteClaim{
+			websites = append(websites, websiteClaim{
 				datedClaim: datedClaimFromStatement(statement),
 				url:        website,
 				domain:     domain,
 			})
 		}
 	}
+	return websites
 }
 
 func datedClaimFromStatement(statement entityStatement) datedClaim {
+	end, endedUnknown := statementEndTime(statement)
 	return datedClaim{
-		statement:  statement.ID,
-		rank:       statement.Rank,
-		start:      statementQualifierTime(statement, wdPropertyStartTime),
-		end:        statementQualifierTime(statement, wdPropertyEndTime),
-		referenced: hasSourceReference(statement.References),
+		statement:    statement.ID,
+		rank:         statement.Rank,
+		start:        statementQualifierTime(statement, wdPropertyStartTime),
+		end:          end,
+		endedUnknown: endedUnknown,
+		referenced:   hasSourceReference(statement.References),
 	}
+}
+
+func statementEndTime(statement entityStatement) (time.Time, bool) {
+	var end time.Time
+	endedUnknown := false
+	for _, snak := range statement.Qualifiers[wdPropertyEndTime] {
+		switch snak.SnakType {
+		case "novalue":
+			continue
+		case "", "value":
+			// parse below
+		default:
+			endedUnknown = true
+			continue
+		}
+
+		var value entityTimeValue
+		if err := json.Unmarshal(snak.DataValue.Value, &value); err != nil {
+			endedUnknown = true
+			continue
+		}
+		parsed := parseWikidataTime(value.Time)
+		if parsed.IsZero() {
+			endedUnknown = true
+			continue
+		}
+		if end.IsZero() || parsed.Before(end) {
+			end = parsed
+		}
+	}
+	return end, endedUnknown
 }
 
 func hasSourceReference(references []entityReference) bool {
@@ -416,7 +515,14 @@ func hasSourceReference(references []entityReference) bool {
 	})
 }
 
+func isValueSnak(snak entitySnak) bool {
+	return snak.SnakType == "" || snak.SnakType == "value"
+}
+
 func statementEntityID(statement entityStatement) string {
+	if !isValueSnak(statement.MainSnak) {
+		return ""
+	}
 	var value entityIDValue
 	if err := json.Unmarshal(statement.MainSnak.DataValue.Value, &value); err != nil {
 		return ""
@@ -425,6 +531,9 @@ func statementEntityID(statement entityStatement) string {
 }
 
 func statementStringValue(statement entityStatement) string {
+	if !isValueSnak(statement.MainSnak) {
+		return ""
+	}
 	var value string
 	if err := json.Unmarshal(statement.MainSnak.DataValue.Value, &value); err != nil {
 		return ""
@@ -433,6 +542,9 @@ func statementStringValue(statement entityStatement) string {
 }
 
 func statementTextValue(statement entityStatement) string {
+	if !isValueSnak(statement.MainSnak) {
+		return ""
+	}
 	var value struct {
 		Text string `json:"text"`
 	}
@@ -444,7 +556,7 @@ func statementTextValue(statement entityStatement) string {
 
 func statementQualifierTime(statement entityStatement, property string) time.Time {
 	qualifiers := statement.Qualifiers[property]
-	if len(qualifiers) == 0 {
+	if len(qualifiers) == 0 || !isValueSnak(qualifiers[0]) {
 		return time.Time{}
 	}
 	var value entityTimeValue
@@ -452,6 +564,40 @@ func statementQualifierTime(statement entityStatement, property string) time.Tim
 		return time.Time{}
 	}
 	return parseWikidataTime(value.Time)
+}
+
+func statementQualifierProportion(statement entityStatement) proportionClaim {
+	qualifiers := statement.Qualifiers[wdPropertyProportion]
+	if len(qualifiers) == 0 {
+		return proportionClaim{}
+	}
+	if len(qualifiers) > 1 || !isValueSnak(qualifiers[0]) {
+		return proportionClaim{present: true}
+	}
+
+	var value entityQuantityValue
+	if err := json.Unmarshal(qualifiers[0].DataValue.Value, &value); err != nil {
+		return proportionClaim{present: true}
+	}
+	amount, err := strconv.ParseFloat(value.Amount, 64)
+	if err != nil || math.IsNaN(amount) || math.IsInf(amount, 0) || amount <= 0 {
+		return proportionClaim{present: true}
+	}
+
+	switch value.Unit {
+	case wdUnitRatio:
+		if amount > 1.0 {
+			return proportionClaim{present: true}
+		}
+		return proportionClaim{present: true, valid: true, ratio: amount}
+	case wdUnitPercent:
+		if amount > 100.0 {
+			return proportionClaim{present: true}
+		}
+		return proportionClaim{present: true, valid: true, ratio: amount / 100.0}
+	default:
+		return proportionClaim{present: true}
+	}
 }
 
 func entityName(document entityDocument, fallback string) string {
@@ -584,10 +730,56 @@ func extractDomainFromURL(rawURL string) string {
 	if err != nil {
 		return ""
 	}
-	host := strings.ToLower(parsed.Hostname())
-	host = strings.TrimPrefix(host, "www.")
-	if !strings.Contains(host, ".") {
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
 		return ""
 	}
-	return strings.TrimSuffix(host, ".")
+	host := parsed.Hostname()
+	if host == "" || net.ParseIP(host) != nil {
+		return ""
+	}
+	ascii, err := canonicalizeDomain(host)
+	if err != nil {
+		return ""
+	}
+	ascii = strings.TrimPrefix(ascii, "www.")
+	if ascii == "" || len(ascii) > 253 || !strings.Contains(ascii, ".") || net.ParseIP(ascii) != nil {
+		return ""
+	}
+	labels := strings.Split(ascii, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return ""
+		}
+	}
+	if !isValidASCIITLD(labels[len(labels)-1]) {
+		return ""
+	}
+	return ascii
+}
+
+func isValidASCIITLD(tld string) bool {
+	if strings.HasPrefix(tld, "xn--") {
+		return len(tld) > 4
+	}
+	if len(tld) < 2 {
+		return false
+	}
+	for i := range len(tld) {
+		if tld[i] < 'a' || tld[i] > 'z' {
+			return false
+		}
+	}
+	return true
+}
+
+func registeredRootDomain(domain string) string {
+	domain = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
+	if domain == "" {
+		return ""
+	}
+	root, err := publicsuffix.EffectiveTLDPlusOne(domain)
+	if err != nil {
+		return domain
+	}
+	return root
 }
