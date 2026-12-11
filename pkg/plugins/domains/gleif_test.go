@@ -379,9 +379,25 @@ func TestGLEIFPlugin_Run_ContextCanceled(t *testing.T) {
 
 	p := newGLEIFPlugin(srv.URL)
 	_, err := p.Run(ctx, plugins.Input{OrgName: "Acme Corp"})
-	if err != nil {
-		assert.ErrorIs(t, err, context.Canceled)
-	}
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestGLEIFPlugin_Run_ContextCanceledDuringResolve(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srv := newGLEIFMockServer(t, map[string]http.HandlerFunc{
+		"/fuzzycompletions": jsonHandler(gleifFuzzyMultiResp("A", "B")),
+		"/lei-records/A": func(w http.ResponseWriter, _ *http.Request) {
+			cancel()
+			_, _ = w.Write(gleifRecordResp(makeLEI("A", "Acme Leaf", "US", true)))
+		},
+		"/lei-records/B": failRoute(t, "resolve must stop after cancellation"),
+	})
+
+	findings, err := (&GLEIFPlugin{client: client.NewNoRetry(), baseURL: srv.URL}).Run(ctx, plugins.Input{OrgName: "Acme"})
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Empty(t, findings)
 }
 
 func TestGLEIFPlugin_Run_PreseedData_ContainsCountry(t *testing.T) {
@@ -1491,6 +1507,10 @@ func withDirectChildrenLink(r leiRecord) leiRecord {
 	r.Relationships.DirectChildren.Links = map[string]string{"related": "https://api.gleif.org/api/v1/lei-records/" + r.ID + "/direct-children"}
 	return r
 }
+func withUltimateParentLink(r leiRecord) leiRecord {
+	r.Relationships.UltimateParent.Links = map[string]string{"relationship-record": "https://api.gleif.org/..."}
+	return r
+}
 func withUltimateChildrenLink(r leiRecord) leiRecord {
 	r.Relationships.UltimateChildren.Links = map[string]string{"related": "https://api.gleif.org/api/v1/lei-records/" + r.ID + "/ultimate-children"}
 	return r
@@ -1645,7 +1665,9 @@ func TestGLEIFPlugin_Run_UltimateChildren_DirectAndIndirectDeduplication(t *test
 			"/lei-records/LEI_LEAF/direct-children": jsonHandler(gleifChildrenResp(1, 1)), "/lei-records/LEI001/ultimate-children": jsonHandler(gleifChildrenResp(1, 1, indirectSub)),
 		})
 		assert.NotContains(t, names, "Acme Leaf LLC")
-		assertGLEIFFinding(t, names, "Acme Grandchild GmbH", "", 10, 40, true)
+		justification := assertGLEIFFinding(t, names, "Acme Grandchild GmbH", "", 10, 40, true).Confidences[0].Justification
+		assert.Contains(t, justification, "candidate #2; skipped 1 earlier candidates")
+		assert.NotContains(t, justification, "leaf entities")
 	})
 }
 
@@ -1726,6 +1748,108 @@ func TestGLEIFPlugin_Run_ParentLEIsQueryDirectChildrenOnly(t *testing.T) {
 	assert.Equal(t, []string{"/lei-records/LEI001/ultimate-children"}, ultimatePaths)
 	assert.Subset(t, directPaths, []string{"/lei-records/LEI_DP/direct-children", "/lei-records/LEI_UP/direct-children"})
 	assert.Subset(t, gleifFindingValues(findings), []string{"Acme US Grandchild", "Acme EU", "Beta Holdings"})
+}
+
+func TestGLEIFPlugin_ResolveEntity_RanksCandidates(t *testing.T) {
+	inactive := makeLEI("DEAD", "SIEBENSTERN", "DE", true)
+	inactive.Attributes.Entity.Status = "INACTIVE"
+	fixtures := []leiRecord{
+		makeLEI("AB", "Qiagen AB", "SE", true),
+		makeLEI("AG", "Qiagen AG", "CH", true),
+		withDirectChildrenLink(makeLEI("MID", "QIAGEN GMBH", "DE", true)),
+		withUltimateChildrenLink(withDirectChildrenLink(makeLEI("TOP", "QIAGEN N.V.", "NL", false))),
+		withUltimateParentLink(withDirectChildrenLink(makeLEI("BMID", "QIAGEN Holding B.V.", "NL", false))),
+		makeLEI("AAR", "QIAGEN AARHUS A/S", "DK", true),
+		makeLEI("PL", "Pfizer", "SE", true),
+		withDirectChildrenLink(makeLEI("PI", "PFIZER INC.", "US", false)),
+		makeLEI("TL", "Target Australia Pty Ltd", "AU", true),
+		withDirectChildrenLink(makeLEI("TK", "Tarkett", "FR", false)),
+		withUltimateParentLink(makeLEI("BLEAF", "Siemens", "DE", false)),
+		inactive,
+	}
+
+	for _, tc := range []struct {
+		name, input string
+		fuzzy       []string
+		wantID      string
+		wantRank    int
+	}{
+		{"ultimate over intermediate and leaf", "QIAGEN", []string{"AB", "MID", "TOP"}, "TOP", 2},
+		{"intermediate over leaf", "QIAGEN", []string{"AB", "MID"}, "MID", 1},
+		{"broken-chain holding is intermediate", "QIAGEN", []string{"BMID", "TOP"}, "TOP", 1},
+		{"exact suffixed name keeps top subsidiary", "qiagen  AG", []string{"AG", "MID", "TOP"}, "AG", 0},
+		{"slash suffix counts as legal suffix", "QIAGEN AARHUS A/S", []string{"AAR", "TOP"}, "AAR", 0},
+		{"bare brand promotes over same-named leaf", "Pfizer", []string{"PL", "PI"}, "PI", 1},
+		{"unrelated holding does not override", "Target", []string{"TL", "TK"}, "TL", 0},
+		{"leaf-only fallback, inactive skipped", "Siemens", []string{"DEAD", "BLEAF"}, "BLEAF", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			routes := map[string]http.HandlerFunc{
+				"/fuzzycompletions": jsonHandler(gleifFuzzyMultiResp(tc.fuzzy...)),
+				"*":                 failRoute(t, "unexpected request"),
+			}
+			for _, r := range fixtures {
+				routes["/lei-records/"+r.ID] = jsonHandler(gleifRecordResp(r))
+			}
+			srv := newGLEIFMockServer(t, routes)
+
+			record, rank, _, err := (&GLEIFPlugin{client: client.NewNoRetry(), baseURL: srv.URL}).resolveEntity(context.Background(), tc.input)
+			require.NoError(t, err)
+			require.NotNil(t, record)
+			assert.Equal(t, tc.wantID, record.ID)
+			assert.Equal(t, tc.wantRank, rank)
+		})
+	}
+}
+
+func TestGLEIFPlugin_Run_BrokenChainPrimaryEmitsUltimateParent(t *testing.T) {
+	primary := withUltimateParentLink(makeLEI("BC", "Acme Holdings Ltd", "GB", false))
+	ultimate := makeLEI("UP", "Acme Group Inc", "US", false)
+	sibling := makeLEI("SIB", "Acme Sister GmbH", "DE", true)
+
+	_, names := runGLEIFPrimary(t, primary, map[string]http.HandlerFunc{
+		"/lei-records/BC/direct-parent-relationship":   failRoute(t, "direct parent has a reporting exception"),
+		"/lei-records/BC/ultimate-parent-relationship": jsonHandler(gleifRelationshipResp("UP")),
+		"/lei-records/UP":                 jsonHandler(gleifRecordResp(ultimate)),
+		"/lei-records/UP/direct-children": jsonHandler(gleifChildrenResp(1, 1, primary, sibling)),
+	})
+
+	assertGLEIFFinding(t, names, "Acme Group Inc", "", 15, 50, false, "ultimate parent of")
+	assertGLEIFFinding(t, names, "Acme Sister GmbH", "Acme Group Inc", 15, 30, true, "Shares corporate parent")
+	assert.NotContains(t, names["Acme Holdings Ltd"].Data, "corporate_parent")
+}
+
+func TestGLEIFPlugin_Run_InheritsSubsidiaryUltimateParent(t *testing.T) {
+	leaf := withUltimateParentLink(makeLEI("LEAF", "Acme Canada ULC", "CA", true))
+	holding := withDirectChildrenLink(makeLEI("HOLD", "Acme Inc", "US", false))
+	acquirer := makeLEI("ACQ", "Buyer Corp", "US", false)
+	acquirerSub := makeLEI("ASUB", "Buyer Canada Corp", "CA", true)
+
+	run := func(t *testing.T, holdingChildren []byte, leafUltimate http.HandlerFunc) map[string]plugins.Finding {
+		srv := newGLEIFMockServer(t, map[string]http.HandlerFunc{
+			"/fuzzycompletions":                              jsonHandler(gleifFuzzyMultiResp("LEAF", "HOLD")),
+			"/lei-records/LEAF":                              jsonHandler(gleifRecordResp(leaf)),
+			"/lei-records/HOLD":                              jsonHandler(gleifRecordResp(holding)),
+			"/lei-records/HOLD/direct-children":              jsonHandler(holdingChildren),
+			"/lei-records/LEAF/ultimate-parent-relationship": leafUltimate,
+			"/lei-records/ACQ":                               jsonHandler(gleifRecordResp(acquirer)),
+			"/lei-records/ACQ/direct-children":               jsonHandler(gleifChildrenResp(1, 1, acquirerSub)),
+		})
+		findings, err := (&GLEIFPlugin{client: client.NewNoRetry(), baseURL: srv.URL}).Run(context.Background(), plugins.Input{OrgName: "Acme"})
+		require.NoError(t, err)
+		return gleifFindingsByValue(findings)
+	}
+
+	t.Run("subsidiary listed under holding", func(t *testing.T) {
+		names := run(t, gleifChildrenResp(1, 1, leaf), jsonHandler(gleifRelationshipResp("ACQ")))
+		assertGLEIFFinding(t, names, "Buyer Corp", "", 10, 40, true, `ultimate parent of a subsidiary of "Acme Inc"`)
+		assertGLEIFFinding(t, names, "Buyer Canada Corp", "Buyer Corp", 10, 30, true, "Shares corporate parent")
+	})
+
+	t.Run("brand match not listed under holding", func(t *testing.T) {
+		names := run(t, gleifChildrenResp(1, 1), failRoute(t, "unlisted subsidiary must not lend its parent"))
+		assert.NotContains(t, names, "Buyer Corp")
+	})
 }
 
 func TestGLEIFPlugin_ResolveEntity_HasChildrenLinkOptimization(t *testing.T) {

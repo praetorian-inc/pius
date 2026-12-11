@@ -99,8 +99,11 @@ func (p *GLEIFPlugin) Run(ctx context.Context, input plugins.Input) ([]plugins.F
 		return nil, nil
 	}
 
-	primary, candidateRank, err := p.resolveEntity(ctx, input.OrgName)
+	primary, candidateRank, subsidiary, err := p.resolveEntity(ctx, input.OrgName)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		log.Printf("[gleif] resolve failed for %q: %v", input.OrgName, err)
 		return nil, nil
 	}
@@ -127,6 +130,7 @@ func (p *GLEIFPlugin) Run(ctx context.Context, input plugins.Input) ([]plugins.F
 	if err := p.enrichUltimateChildren(ctx, primary, directComplete, &out); err != nil {
 		return uniqueFindings(out.findings), err
 	}
+	parents = append(parents, p.inheritUltimateParent(ctx, primary, subsidiary, &out)...)
 	for _, parent := range parents {
 		if _, err := p.enrichChildren(ctx, parent.lei, primary.ID, "sibling", parent.name, &out); err != nil {
 			return uniqueFindings(out.findings), err
@@ -194,31 +198,59 @@ func hasUltimateChildren(record *leiRecord) bool {
 // each, and returns their confirmed GLEIF names for primary and sibling metadata.
 // Best-effort: errors log and continue.
 func (p *GLEIFPlugin) enrichParents(ctx context.Context, primary *leiRecord, out *gleifResults) ([]gleifParent, string) {
-	if !hasParent(primary) {
-		return nil, ""
+	var parents []gleifParent
+	var directLEI, directParentName string
+
+	// A broken chain (direct-parent reporting exception) still has an ultimate parent; the direct lookup would 404.
+	if hasRelationshipRecord(primary.Relationships.DirectParent) {
+		lei, err := p.getDirectParent(ctx, primary.ID)
+		if err != nil {
+			log.Printf("[gleif] direct parent failed for %s: %v", primary.ID, err)
+		}
+		if lei != "" {
+			directLEI = lei
+			directParentName = p.emitRelated(ctx, lei, "direct-parent", out)
+			parents = append(parents, gleifParent{lei: lei, name: directParentName})
+		}
 	}
 
-	directLEI, err := p.getDirectParent(ctx, primary.ID)
-	if err != nil {
-		log.Printf("[gleif] direct parent failed for %s: %v", primary.ID, err)
-		return nil, ""
-	}
-	if directLEI == "" {
-		return nil, ""
-	}
-
-	directParentName := p.emitRelated(ctx, directLEI, "direct-parent", out)
-	parents := []gleifParent{{lei: directLEI, name: directParentName}}
-
-	ultimateLEI, err := p.getUltimateParent(ctx, primary.ID)
-	if err != nil {
-		log.Printf("[gleif] ultimate parent failed for %s: %v", primary.ID, err)
-	} else if ultimateLEI != "" && ultimateLEI != directLEI {
-		ultimateParentName := p.emitRelated(ctx, ultimateLEI, "ultimate-parent", out)
-		parents = append(parents, gleifParent{lei: ultimateLEI, name: ultimateParentName})
+	if hasParent(primary) {
+		lei, err := p.getUltimateParent(ctx, primary.ID)
+		if err != nil {
+			log.Printf("[gleif] ultimate parent failed for %s: %v", primary.ID, err)
+		}
+		if lei != "" && lei != directLEI {
+			parents = append(parents, gleifParent{lei: lei, name: p.emitRelated(ctx, lei, "ultimate-parent", out)})
+		}
 	}
 
 	return parents, directParentName
+}
+
+// inheritUltimateParent emits an acquirer recorded only on a subsidiary GLEIF lists under primary (STERICYCLE, ULC -> WASTE MANAGEMENT).
+func (p *GLEIFPlugin) inheritUltimateParent(ctx context.Context, primary, subsidiary *leiRecord, out *gleifResults) []gleifParent {
+	if subsidiary == nil || hasParent(primary) {
+		return nil
+	}
+	if _, listed := leiSet(out.findings)[subsidiary.ID]; !listed {
+		return nil
+	}
+
+	lei, err := p.getUltimateParent(ctx, subsidiary.ID)
+	if err != nil {
+		log.Printf("[gleif] ultimate parent failed for %s: %v", subsidiary.ID, err)
+		return nil
+	}
+	if lei == "" || lei == primary.ID {
+		return nil
+	}
+
+	name := p.emitRelated(ctx, lei, "subsidiary-ultimate-parent", out)
+	if name == "" {
+		return nil
+	}
+
+	return []gleifParent{{lei: lei, name: name}}
 }
 
 // emitRelated fetches a single LEI record, emits a preseed finding, and returns
@@ -601,31 +633,98 @@ func isNotFound(err error) bool {
 	return err != nil && strings.Contains(err.Error(), fmt.Sprintf("status %d", http.StatusNotFound))
 }
 
-// resolveEntity resolves a company name to a GLEIF entity with corporate
-// hierarchy. Fuzzycompletions may return a leaf entity first (e.g. a regional
-// subsidiary with no children), so we try candidates until we find one that
-// has a parent or children — those are the ones worth traversing.
-// Returns the record and the 0-based candidate index (for confidence scoring).
-func (p *GLEIFPlugin) resolveEntity(ctx context.Context, name string) (*leiRecord, int, error) {
+// resolveEntity picks the root (exact legal-name match > ultimate holding > intermediate holding > first linked candidate) and a branded subsidiary for inheritUltimateParent.
+func (p *GLEIFPlugin) resolveEntity(ctx context.Context, name string) (*leiRecord, int, *leiRecord, error) {
 	leis, err := p.fuzzyResolve(ctx, name)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
 
+	brand := gleifBrandTokens(name)
+	namesLegalEntity := hasLegalSuffix(name)
+	var intermediate, fallback, subsidiary *leiRecord
+	var intermediateRank, fallbackRank int
+	topActive := true
+
 	for i, lei := range leis {
+		if ctx.Err() != nil {
+			return nil, 0, nil, ctx.Err()
+		}
+
 		record, err := p.getRecord(ctx, lei)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, 0, nil, ctx.Err()
+			}
 			log.Printf("[gleif] candidate %s failed: %v", lei, err)
 			continue
 		}
 		if record.Attributes.Entity.Status != "ACTIVE" {
 			continue
 		}
-		if hasParent(record) || p.hasChildren(ctx, record) {
-			return record, i, nil
+		isTop := topActive
+		topActive = false
+
+		parent := hasParent(record)
+		children := hasDirectChildren(record) || hasUltimateChildren(record)
+		if !parent && !children {
+			// Records without relationship links (legacy fixtures) fall back to the probe.
+			children = p.hasChildren(ctx, record)
+		}
+		if ctx.Err() != nil {
+			return nil, 0, nil, ctx.Err()
+		}
+		if !parent && !children {
+			continue
+		}
+
+		legalName := record.Attributes.Entity.LegalName.Name
+		if isTop && namesLegalEntity && sameLegalName(name, legalName) {
+			return record, i, subsidiary, nil
+		}
+
+		branded := legalNameHasBrandPrefix(legalName, brand)
+		if subsidiary == nil && branded && hasRelationshipRecord(record.Relationships.UltimateParent) {
+			subsidiary = record
+		}
+
+		holding := children && branded
+		switch {
+		case holding && !parent:
+			return record, i, subsidiary, nil
+		case holding && intermediate == nil:
+			intermediate, intermediateRank = record, i
+		case !holding && fallback == nil:
+			fallback, fallbackRank = record, i
 		}
 	}
-	return nil, 0, nil
+
+	if intermediate != nil {
+		return intermediate, intermediateRank, subsidiary, nil
+	}
+
+	return fallback, fallbackRank, subsidiary, nil
+}
+
+// hasLegalSuffix reports whether name ends in a legal form ("AG", "A/S", "N.V."), i.e. names one entity, not a brand.
+func hasLegalSuffix(name string) bool {
+	fields := strings.Fields(strings.ToLower(name))
+	if len(fields) < 2 {
+		return false
+	}
+
+	suffix := strings.Map(func(r rune) rune {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return r
+		}
+		return -1
+	}, fields[len(fields)-1])
+
+	return whoisdata.LegalSuffixes[suffix]
+}
+
+func sameLegalName(a, b string) bool {
+	return strings.EqualFold(strings.Join(strings.Fields(a), " "), strings.Join(strings.Fields(b), " "))
 }
 
 // ── API methods ───────────────────────────────────────────────────────────────
@@ -763,9 +862,10 @@ func (p *GLEIFPlugin) getRelationRecords(ctx context.Context, lei, relation stri
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-// hasParent reports whether the record has a registered direct parent LEI.
+// hasParent reports whether the record has a registered direct or ultimate parent LEI.
 func hasParent(record *leiRecord) bool {
-	return hasRelationshipRecord(record.Relationships.DirectParent)
+	return hasRelationshipRecord(record.Relationships.DirectParent) ||
+		hasRelationshipRecord(record.Relationships.UltimateParent)
 }
 
 // recordToPreseed converts a GLEIF LEI record to a FindingPreseed with
@@ -798,7 +898,7 @@ func (p *GLEIFPlugin) recordToPreseed(record leiRecord, relation, corporateParen
 			fmt.Sprintf("Resolved %q to GLEIF entity %q (top candidate)", p.orgName, p.primaryName))
 	} else {
 		plugins.AddConfidence(&f, 10,
-			fmt.Sprintf("Resolved %q to GLEIF entity %q (candidate #%d, skipped %d leaf entities)",
+			fmt.Sprintf("Resolved %q to GLEIF entity %q (candidate #%d; skipped %d earlier candidates)",
 				p.orgName, p.primaryName, p.candidateRank+1, p.candidateRank))
 	}
 
@@ -812,6 +912,9 @@ func (p *GLEIFPlugin) recordToPreseed(record leiRecord, relation, corporateParen
 	case "ultimate-parent":
 		plugins.AddConfidence(&f, 50,
 			fmt.Sprintf("LEI registry lists %q as ultimate parent of %q", name, p.primaryName))
+	case "subsidiary-ultimate-parent":
+		plugins.AddConfidence(&f, 40,
+			fmt.Sprintf("LEI registry lists %q as ultimate parent of a subsidiary of %q (not recorded on %q itself)", name, p.primaryName, p.primaryName))
 	case "subsidiary":
 		plugins.AddConfidence(&f, 50,
 			fmt.Sprintf("LEI registry lists %q as direct subsidiary of %q", name, p.primaryName))
