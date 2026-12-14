@@ -794,6 +794,60 @@ func TestGLEIFPlugin_Run_EmitsResidualBrandMatchAndSkipsFundAndLinked(t *testing
 	assert.NotContains(t, names, "QIAGEN GMBH")
 }
 
+func TestGLEIFPlugin_Run_ReportingExceptionAffiliateContract(t *testing.T) {
+	primary := makeLEI("LEI001", "QIAGEN N.V.", "NL", false)
+	child := makeLEI("LEI010", "Qiagen AB", "SE", true)
+	nonConsolidating := makeLEI("LEI030", "QIAGEN DEUTSCHLAND HOLDING GMBH", "DE", false)
+	unreadable := makeLEI("LEI031", "QIAGEN US FINANCE LLC", "US", false)
+	var primaryExceptionFetched atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/fuzzycompletions"):
+			_, _ = w.Write(gleifFuzzyResp("LEI001"))
+		case r.URL.Path == "/lei-records/LEI001":
+			_, _ = w.Write(gleifRecordResp(primary))
+		case r.URL.Path == "/lei-records/LEI001/direct-children":
+			_, _ = w.Write(gleifChildrenResp(1, 1, child))
+		case strings.HasPrefix(r.URL.Path, "/lei-records/LEI001/") && strings.HasSuffix(r.URL.Path, "-reporting-exception"):
+			primaryExceptionFetched.Store(true)
+			http.NotFound(w, r)
+		case r.URL.Path == "/lei-records/LEI030/direct-parent-reporting-exception":
+			_, _ = w.Write([]byte(`{"data":{"attributes":{"reason":"NON_CONSOLIDATING"}}}`))
+		case r.URL.Path == "/lei-records" && r.URL.Query().Get("filter[entity.legalName]") == "qiagen":
+			_, _ = w.Write(gleifSearchResp(3, primary, nonConsolidating, unreadable))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := &GLEIFPlugin{client: client.NewNoRetry(), baseURL: srv.URL}
+	findings, err := p.Run(context.Background(), plugins.Input{OrgName: "QIAGEN N.V."})
+	require.NoError(t, err)
+
+	names := gleifFindingsByValue(findings)
+
+	got, ok := names["QIAGEN DEUTSCHLAND HOLDING GMBH"]
+	require.True(t, ok)
+	require.Len(t, got.Confidences, 2)
+	assert.Contains(t, got.Confidences[1].Justification, "reporting exception NON_CONSOLIDATING")
+
+	got, ok = names["QIAGEN US FINANCE LLC"]
+	require.True(t, ok)
+	assert.True(t, plugins.NeedsReview(got))
+	assert.NotContains(t, got.Data, "corporate_parent")
+	require.Len(t, got.Confidences, 2)
+	assert.Contains(t, got.Confidences[1].Justification, "reporting exception filed, reason unavailable")
+
+	got, ok = names["QIAGEN N.V."]
+	require.True(t, ok)
+	assert.Len(t, got.Confidences, 1)
+	assert.NotContains(t, got.Data, "corporate_parent")
+	assert.False(t, primaryExceptionFetched.Load())
+}
+
 func TestGLEIFPlugin_Run_SkipsNameExpansionAboveContainsCap(t *testing.T) {
 	primary := makeLEI("LEI001", "QIAGEN N.V.", "NL", false)
 	child := makeLEI("LEI010", "Qiagen AB", "SE", true)
