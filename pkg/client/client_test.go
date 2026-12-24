@@ -105,6 +105,19 @@ func TestClient_Get_SanitizesAPIKeyInErrorMessages(t *testing.T) {
 	assert.NotContains(t, err.Error(), "SECRET_API_KEY_12345", "error should NOT contain actual API key")
 }
 
+func TestClient_Get_RedactsTransportErrorURL(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := client.NewNoRetry().Get(ctx, "http://127.0.0.1/search?KEY=TRANSPORT_SECRET&query=test")
+
+	require.ErrorIs(t, err, context.Canceled)
+	var urlErr *url.Error
+	require.ErrorAs(t, err, &urlErr)
+	assert.ErrorIs(t, urlErr.Err, context.Canceled)
+	assert.Equal(t, "http://127.0.0.1/search?KEY=REDACTED&query=test", urlErr.URL)
+	assert.NotContains(t, err.Error(), "TRANSPORT_SECRET")
+}
+
 func TestClient_Get_SanitizesMultipleKeyFormats(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
@@ -424,100 +437,91 @@ func TestClient_Get_RedactsBoundaryCutSecretAfterRepeatedEchoShrinkage(t *testin
 
 func TestClient_Get_RedactsPercent20EncodedQuerySecret(t *testing.T) {
 	tests := []struct {
-		name        string
-		query       string
-		bodyFn      func(r *http.Request) string
-		excludes    []string
-		snippetOnly bool // sanitizeURL leaves raw unparsed queries intact; verify body snippet redaction
+		name     string
+		query    string
+		bodyFn   func(r *http.Request) string
+		excludes []string
+		want     string
 	}{
 		{
 			name:     "plus_query_echoed_as_percent20",
+			want:     "bad REDACTED",
 			query:    "?key=my+secret+token",
 			bodyFn:   func(_ *http.Request) string { return "bad my%20secret%20token" },
 			excludes: []string{"my%20secret%20token", "my secret token", "my+secret+token"},
 		},
 		{
 			name:     "percent20_query_echoed_verbatim",
+			want:     "bad query key=REDACTED",
 			query:    "?key=my%20secret%20token",
 			bodyFn:   func(r *http.Request) string { return "bad query " + r.URL.RawQuery },
 			excludes: []string{"my%20secret%20token", "my secret token", "my+secret+token"},
 		},
 		{
 			name:     "lowercase_percent_encoded_hex",
+			want:     "bad query key=REDACTED&query=test",
 			query:    "?key=abc%2b123%3d%3d&query=test",
 			bodyFn:   func(r *http.Request) string { return "bad query " + r.URL.RawQuery },
 			excludes: []string{"abc%2b123%3d%3d", "abc+123=="},
 		},
 		{
-			name:        "raw_unescaped_semicolon_and_invalid_percent",
-			query:       "?apikey=secret;val%ZZ1234",
-			bodyFn:      func(_ *http.Request) string { return "bad key: secret;val%ZZ1234" },
-			excludes:    []string{"secret;val%ZZ1234"},
-			snippetOnly: true,
+			name:     "raw_unescaped_semicolon_and_invalid_percent",
+			query:    "?apikey=secret;val%ZZ1234",
+			bodyFn:   func(_ *http.Request) string { return "bad key: secret;val%ZZ1234" },
+			excludes: []string{"secret;val%ZZ1234"},
+			want:     "[invalid URL]: bad key: REDACTED",
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			errMsg, serverURL := do422Get(t, tc.query, nil, tc.bodyFn)
-			target := errMsg
-			if tc.snippetOnly {
-				var ok bool
-				target, ok = strings.CutPrefix(errMsg, "unexpected status 422 from "+serverURL+tc.query+": ")
-				require.True(t, ok, "expected body snippet after URL in %q", errMsg)
-			}
-
+			errMsg, _ := do422Get(t, tc.query, nil, tc.bodyFn)
 			for _, leaked := range tc.excludes {
-				assert.NotContains(t, target, leaked)
+				assert.NotContains(t, errMsg, leaked)
 			}
-			assert.Contains(t, target, "REDACTED")
+			assert.Contains(t, errMsg, tc.want)
 		})
 	}
 }
 
 func TestClient_Get_RedactsRepeatedSensitiveQueryKeys(t *testing.T) {
 	tests := []struct {
-		name        string
-		query       string
-		body        string
-		excludes    []string
-		snippetOnly bool // sanitizeURL is case-sensitive per sanitize_test.go; verify body snippet redaction
+		name     string
+		query    string
+		body     string
+		excludes []string
+		wantBody string
 	}{
 		{
 			name:     "repeated_key_echoes_both",
 			query:    "?key=FIRST_SECRET_VAL&key=SECOND_SECRET_VAL",
 			body:     "bad keys: FIRST_SECRET_VAL and SECOND_SECRET_VAL",
 			excludes: []string{"FIRST_SECRET_VAL", "SECOND_SECRET_VAL"},
+			wantBody: "bad keys: REDACTED and REDACTED",
 		},
 		{
 			name:     "empty_first_key_with_non_empty_second",
 			query:    "?key=&key=SECOND_SECRET_VAL",
 			body:     "bad key: SECOND_SECRET_VAL",
 			excludes: []string{"SECOND_SECRET_VAL"},
+			wantBody: "bad key: REDACTED",
 		},
 		{
-			name:        "uppercase_query_key",
-			query:       "?KEY=UPPER_SECRET_VALUE",
-			body:        "bad key: UPPER_SECRET_VALUE",
-			excludes:    []string{"UPPER_SECRET_VALUE"},
-			snippetOnly: true,
+			name:     "uppercase_query_key",
+			query:    "?KEY=UPPER_SECRET_VALUE",
+			body:     "bad key: UPPER_SECRET_VALUE",
+			excludes: []string{"UPPER_SECRET_VALUE"},
+			wantBody: "bad key: REDACTED",
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			errMsg, serverURL := do422Get(t, tc.query, nil, func(_ *http.Request) string { return tc.body })
-			target := errMsg
-			if tc.snippetOnly {
-				var ok bool
-				target, ok = strings.CutPrefix(errMsg, "unexpected status 422 from "+serverURL+tc.query+": ")
-				require.True(t, ok, "expected body snippet after URL in %q", errMsg)
-			}
-
+			errMsg, _ := do422Get(t, tc.query, nil, func(_ *http.Request) string { return tc.body })
 			for _, leaked := range tc.excludes {
-				assert.NotContains(t, target, leaked)
+				assert.NotContains(t, errMsg, leaked)
 			}
-			assert.Contains(t, target, "REDACTED")
+			assert.Contains(t, errMsg, "=REDACTED: "+tc.wantBody)
 		})
 	}
 }
