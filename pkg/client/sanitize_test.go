@@ -6,14 +6,13 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-// Internal tests for sanitizeURL function edge cases
 func TestSanitizeURL_EdgeCases(t *testing.T) {
 	tests := []struct {
 		name     string
 		input    string
 		expected string
-		contains []string    // strings that MUST be in output
-		excludes []string    // strings that MUST NOT be in output
+		contains []string
+		excludes []string
 	}{
 		{
 			name:     "basic key param",
@@ -100,6 +99,11 @@ func TestSanitizeURL_EdgeCases(t *testing.T) {
 			input:    "https://api.example.com/data?Access_Token=MIXED_SECRET&format=json",
 			contains: []string{"REDACTED", "format=json"},
 			excludes: []string{"MIXED_SECRET"},
+		},
+		{
+			name:     "invalid query escape returns marker",
+			input:    "https://api.example.com/search?KEY=SECRET%ZZ&query=test",
+			expected: "[invalid URL]",
 		},
 		{
 			name:     "invalid URL returns marker",
