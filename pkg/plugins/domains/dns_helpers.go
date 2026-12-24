@@ -8,11 +8,13 @@ import (
 	"log/slog"
 	"math"
 	"net"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/miekg/dns"
 	"github.com/praetorian-inc/pius/pkg/plugins"
+	"golang.org/x/net/idna"
 	"golang.org/x/net/publicsuffix"
 )
 
@@ -42,6 +44,53 @@ func normalizeDomain(domain string) string {
 	domain = strings.TrimSuffix(domain, ".")
 	domain = strings.ToLower(domain)
 	return domain
+}
+
+var dnsIDNAProfile = idna.New(
+	idna.MapForLookup(),
+	idna.VerifyDNSLength(true),
+	idna.BidiRule(),
+)
+
+// canonicalizeDomain normalizes a hostname and converts it to lowercase ASCII
+// (Punycode) using UTS #46 lookup mapping with DNS length and bidi checks.
+func canonicalizeDomain(domain string) (string, error) {
+	domain = normalizeDomain(domain)
+	ascii, err := dnsIDNAProfile.ToASCII(domain)
+	if err != nil {
+		return "", err
+	}
+	return strings.ToLower(ascii), nil
+}
+
+// parseHostURL trims raw, defaults scheme-less inputs to "https://", and parses
+// the resulting URL. Empty or whitespace-only inputs return (nil, "", nil).
+// The normalized input string is returned alongside any parse error so callers
+// can preserve legacy fallback behavior.
+func parseHostURL(raw string) (*url.URL, string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, "", nil
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "https://" + raw
+	}
+	u, err := url.Parse(raw)
+	return u, raw, err
+}
+
+// stripScheme removes URL scheme and path, returning just the host.
+// "https://blog.example.com/path" → "blog.example.com"
+func stripScheme(raw string) string {
+	u, normalized, err := parseHostURL(raw)
+	if err != nil {
+		return normalized
+	}
+	if u == nil {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	return strings.TrimSuffix(host, ".")
 }
 
 // matchesDomain returns true if host equals domain or is a subdomain of domain.

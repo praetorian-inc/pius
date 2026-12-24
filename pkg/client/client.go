@@ -2,6 +2,7 @@ package client
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -9,17 +10,11 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
+	"unicode"
 )
-
-var sensitiveQueryParams = map[string]bool{
-	"key":          true,
-	"apikey":       true,
-	"api_key":      true,
-	"token":        true,
-	"access_token": true,
-}
 
 const (
 	defaultTimeout  = 30 * time.Second
@@ -27,6 +22,10 @@ const (
 	maxResponseSize = 10 << 20 // 10 MB
 	userAgent       = "pius/1.0 (github.com/praetorian-inc/pius)"
 )
+
+// sensitiveQueryKeys are query parameters whose values are credentials.
+// URL sanitization and 4xx body redaction must use the same set.
+var sensitiveQueryKeys = []string{"key", "apikey", "api_key", "token", "access_token"}
 
 // Client is a shared HTTP client with retry logic.
 type Client struct {
@@ -65,8 +64,8 @@ func sanitizeURL(rawURL string) string {
 	q := parsed.Query()
 	redacted := false
 	for key := range q {
-		if sensitiveQueryParams[strings.ToLower(key)] {
-			q.Set(key, "REDACTED")
+		if isSensitiveQueryKey(key) {
+			q.Set(key, redactionMarker)
 			redacted = true
 		}
 	}
@@ -94,6 +93,40 @@ func (c *Client) GetWithHeaders(ctx context.Context, url string, headers map[str
 // PostWithHeaders performs an HTTP POST with custom headers, retrying on 429/5xx.
 func (c *Client) PostWithHeaders(ctx context.Context, url string, body []byte, headers map[string]string) ([]byte, error) {
 	return c.do(ctx, http.MethodPost, url, body, headers)
+}
+
+// SanitizeErrorText collapses whitespace/control characters and invalid UTF-8
+// in s, redacts any non-empty secrets (including URL-escaped forms) with
+// "REDACTED", and truncates the result to at most maxBytes on a valid UTF-8
+// boundary when maxBytes > 0.
+func SanitizeErrorText(s string, maxBytes int, secrets ...string) string {
+	collapsed := normalizeSnippet(s)
+	if collapsed == "" {
+		return ""
+	}
+
+	var expanded []string
+	seen := make(map[string]struct{}, len(secrets)*3)
+	add := func(raw string) {
+		v := normalizeSnippet(raw)
+		if v == "" {
+			return
+		}
+		if _, ok := seen[v]; ok {
+			return
+		}
+		seen[v] = struct{}{}
+		expanded = append(expanded, v)
+	}
+	for _, secret := range secrets {
+		if secret == "" {
+			continue
+		}
+		addEncodedSecretVariants(secret, add)
+	}
+
+	redacted := redactSnippet(collapsed, expanded, 0, false)
+	return truncateSnippet(redacted, maxBytes)
 }
 
 // do is the shared retry loop for GET and POST requests.
@@ -140,8 +173,12 @@ func (c *Client) do(ctx context.Context, method, url string, body []byte, header
 			continue
 		}
 		if resp.StatusCode != http.StatusOK {
+			snippet := readErrorSnippet(resp.Body, url, req.Header)
 			_ = resp.Body.Close()
-			return nil, fmt.Errorf("unexpected status %d from %s", resp.StatusCode, sanitizeURL(url))
+			if snippet == "" {
+				return nil, fmt.Errorf("unexpected status %d from %s", resp.StatusCode, sanitizeURL(url))
+			}
+			return nil, fmt.Errorf("unexpected status %d from %s: %s", resp.StatusCode, sanitizeURL(url), snippet)
 		}
 
 		respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize+1))
@@ -155,4 +192,206 @@ func (c *Client) do(ctx context.Context, method, url string, body []byte, header
 		return respBody, nil
 	}
 	return nil, fmt.Errorf("after %d attempts: %w", c.retries, errors.Join(retryErrs...))
+}
+
+const (
+	errorSnippetLimit     = 512
+	errorSnippetReadLimit = 4096
+	maxErrorSnippetRead   = 64 << 10 // 64 KiB cap on 4xx body reads
+	redactionMarker       = "REDACTED"
+	// minSecretLen >= len(redactionMarker) is load-bearing so replacement never
+	// expands the truncated tail past the bytes removed by tail-bounding.
+	minSecretLen = len(redactionMarker)
+)
+
+var credentialHeaderSubstrings = []string{"key", "token", "auth", "secret", "pass"}
+
+// readErrorSnippet returns a bounded, whitespace-collapsed piece of a non-200
+// body, or "" when the body is empty, whitespace, or cannot be safely bounded
+// without risking a truncated-secret leak. Request headers are never copied
+// into the result; header and query secret values are stripped if the server
+// echoes them.
+func readErrorSnippet(body io.Reader, rawURL string, headers http.Header) string {
+	secrets := extractSecrets(rawURL, headers)
+	maxSecret := maxSecretLen(secrets)
+
+	readLimit := maxErrorSnippetRead
+	if maxSecret < maxErrorSnippetRead-errorSnippetReadLimit {
+		readLimit = errorSnippetReadLimit + maxSecret
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(body, int64(readLimit)+1))
+	if err != nil {
+		return ""
+	}
+	truncated := len(raw) > readLimit
+	if truncated {
+		raw = raw[:readLimit]
+	}
+
+	collapsed := normalizeSnippet(string(raw))
+	if collapsed == "" {
+		return ""
+	}
+	snippet := redactSnippet(collapsed, secrets, maxSecret, truncated)
+	if snippet == "" {
+		return ""
+	}
+	return truncateSnippet(snippet, errorSnippetLimit)
+}
+
+func truncateSnippet(s string, maxBytes int) string {
+	if maxBytes > 0 && len(s) > maxBytes {
+		s = strings.ToValidUTF8(s[:maxBytes], "")
+	}
+	return strings.TrimSpace(s)
+}
+
+func extractSecrets(rawURL string, headers http.Header) []string {
+	seen := make(map[string]struct{})
+	var secrets []string
+	add := func(raw string) {
+		s := normalizeSnippet(raw)
+		if len(s) < minSecretLen {
+			return
+		}
+		if _, ok := seen[s]; ok {
+			return
+		}
+		seen[s] = struct{}{}
+		secrets = append(secrets, s)
+	}
+
+	extractQuerySecrets(rawURL, add)
+	extractHeaderSecrets(headers, add)
+	return secrets
+}
+
+func extractQuerySecrets(rawURL string, add func(string)) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return
+	}
+	extractParsedQuerySecrets(parsed.Query(), add)
+	extractRawQuerySecrets(parsed.RawQuery, add)
+}
+
+func extractParsedQuerySecrets(q url.Values, add func(string)) {
+	for k, values := range q {
+		if !isSensitiveQueryKey(k) {
+			continue
+		}
+		for _, value := range values {
+			addEncodedSecretVariants(value, add)
+		}
+	}
+}
+
+func addEncodedSecretVariants(value string, add func(string)) {
+	normalized := normalizeSnippet(value)
+	if normalized == "" {
+		return
+	}
+	add(normalized)
+	escaped := url.QueryEscape(value)
+	add(escaped)
+	add(strings.ReplaceAll(escaped, "+", "%20"))
+}
+
+func extractRawQuerySecrets(rawQuery string, add func(string)) {
+	if rawQuery == "" {
+		return
+	}
+	for _, pair := range strings.Split(rawQuery, "&") {
+		rawK, rawV, ok := strings.Cut(pair, "=")
+		if !ok {
+			continue
+		}
+		if isRawSensitiveQueryKey(rawK) {
+			add(rawV)
+		}
+	}
+}
+
+func extractHeaderSecrets(headers http.Header, add func(string)) {
+	for name, values := range headers {
+		if !credentialHeader(name) {
+			continue
+		}
+		for _, value := range values {
+			collapsed := normalizeSnippet(value)
+			add(collapsed)
+			if _, rest, ok := strings.Cut(collapsed, " "); ok {
+				add(rest)
+			}
+		}
+	}
+}
+
+func isSensitiveQueryKey(key string) bool {
+	for _, k := range sensitiveQueryKeys {
+		if strings.EqualFold(key, k) {
+			return true
+		}
+	}
+	return false
+}
+
+func isRawSensitiveQueryKey(rawK string) bool {
+	if isSensitiveQueryKey(rawK) {
+		return true
+	}
+	unescaped, err := url.QueryUnescape(rawK)
+	return err == nil && isSensitiveQueryKey(unescaped)
+}
+
+func credentialHeader(name string) bool {
+	lower := strings.ToLower(name)
+	for _, sub := range credentialHeaderSubstrings {
+		if strings.Contains(lower, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func maxSecretLen(secrets []string) int {
+	maxLen := 0
+	for _, s := range secrets {
+		if len(s) > maxLen {
+			maxLen = len(s)
+		}
+	}
+	return maxLen
+}
+
+func redactSnippet(collapsed string, secrets []string, maxSecret int, truncated bool) string {
+	if len(secrets) == 0 {
+		return collapsed
+	}
+	slices.SortFunc(secrets, func(a, b string) int {
+		if c := cmp.Compare(len(b), len(a)); c != 0 {
+			return c
+		}
+		return cmp.Compare(a, b)
+	})
+	pairs := make([]string, 0, len(secrets)*2)
+	for _, s := range secrets {
+		pairs = append(pairs, s, redactionMarker)
+	}
+	redacted := strings.NewReplacer(pairs...).Replace(collapsed)
+	if !truncated || maxSecret <= 0 {
+		return redacted
+	}
+	if len(redacted) <= maxSecret {
+		return ""
+	}
+	return strings.ToValidUTF8(redacted[:len(redacted)-maxSecret], "")
+}
+
+func normalizeSnippet(s string) string {
+	valid := strings.ToValidUTF8(s, "")
+	return strings.Join(strings.FieldsFunc(valid, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	}), " ")
 }

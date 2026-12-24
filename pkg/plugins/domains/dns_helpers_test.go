@@ -3,11 +3,13 @@ package domains
 import (
 	"context"
 	"net"
+	"strings"
 	"testing"
 
 	"github.com/miekg/dns"
 	"github.com/praetorian-inc/pius/pkg/plugins"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // ── extractParent ───────────────────────────────────────────────────────────
@@ -60,6 +62,79 @@ func TestIsDomainName(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.input, func(t *testing.T) {
 			assert.Equal(t, tt.want, isDomainName(tt.input))
+		})
+	}
+}
+
+// ── stripScheme ───────────────────────────────────────────────────────────
+
+func TestStripScheme(t *testing.T) {
+	tests := []struct {
+		input    string
+		expected string
+	}{
+		{"https://blog.example.com/path", "blog.example.com"},
+		{"http://example.com", "example.com"},
+		{"example.com", "example.com"},
+		{"https://example.com/", "example.com"},
+		{"HTTPS://EXAMPLE.COM", "example.com"},
+		{"example.com.", "example.com"},
+		{"  example.com  ", "example.com"},
+		{"", ""},
+		// Preserves existing github-org and favicon-hash caller contracts:
+		{"https://www.example.com/path", "www.example.com"},
+		{"https://dev_blog.acme.com/posts", "dev_blog.acme.com"},
+		{"dev_api.example.com", "dev_api.example.com"},
+		{"1.2.3.4:8443", "1.2.3.4"},
+		// Preserves legacy url.Parse error fallback behavior:
+		{"http://[::1", "http://[::1"},
+		{"[::1", "https://[::1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.input, func(t *testing.T) {
+			assert.Equal(t, tt.expected, stripScheme(tt.input))
+		})
+	}
+}
+
+// ── canonicalizeDomain ────────────────────────────────────────────────────
+
+func TestCanonicalizeDomain(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		want    string
+		wantErr bool
+	}{
+		// Valid ASCII & normalization
+		{"ascii_lowercase", "example.com", "example.com", false},
+		{"ascii_trimmed_upper_trailing_dot", "  Example.COM.  ", "example.com", false},
+		{"ascii_max_label_63", strings.Repeat("a", 63) + ".com", strings.Repeat("a", 63) + ".com", false},
+		// Valid Unicode & Punycode
+		{"unicode_nfc", "münchen.de", "xn--mnchen-3ya.de", false},
+		{"unicode_nfd_combining_mark", "mu\u0308nchen.de", "xn--mnchen-3ya.de", false},
+		{"unicode_cjk", "食狮.公司.cn", "xn--85x722f.xn--55qx5d.cn", false},
+		{"already_punycode", "xn--mnchen-3ya.de", "xn--mnchen-3ya.de", false},
+		// Invalid labels & malformed Punycode
+		{"empty", "", "", true},
+		{"empty_label_middle", "acme..com", "", true},
+		{"empty_label_leading", ".acme.com", "", true},
+		{"overlong_ascii_label_64", strings.Repeat("a", 64) + ".com", "", true},
+		{"overlong_punycode_label_64", strings.Repeat("a", 56) + "ü.de", "", true},
+		{"malformed_punycode_ascii_only", "xn--example-.com", "", true},
+		{"underscore_rejected", "foo_bar.com", "", true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := canonicalizeDomain(tt.input)
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Empty(t, got)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
 		})
 	}
 }

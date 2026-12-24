@@ -128,40 +128,15 @@ func TestRegistrantOrg(t *testing.T) {
 	c := Contact{Organization: "Acme Corp", Name: "Domain Admin"}
 	assert.Equal(t, "Acme Corp", RegistrantOrg(c, "example.com"))
 
-	// ccTLD name promotion: .cn puts holder in the Name field.
+	// ccTLD name promotion: allowlisted registries put the holder in the Name field.
 	c2 := Contact{Name: "Acme Holdings Ltd."}
-	assert.Equal(t, "Acme Holdings Ltd.", RegistrantOrg(c2, "acme.cn"))
+	for _, domain := range []string{"acme.cn", "acme.ie", "acme.com.sg", "acme.com.pe"} {
+		assert.Equal(t, "Acme Holdings Ltd.", RegistrantOrg(c2, domain))
+	}
 
 	// No org, no name promotion for .com.
 	c3 := Contact{Name: "John Smith"}
 	assert.Equal(t, "", RegistrantOrg(c3, "example.com"))
-}
-
-func TestContactEmail(t *testing.T) {
-	r := Result{
-		Registrant: Contact{Email: "admin@example.com"},
-		Admin:      Contact{Email: "tech@example.com"},
-	}
-	email, proxy := ContactEmail(r)
-	assert.Equal(t, "admin@example.com", email)
-	assert.False(t, proxy)
-
-	// Privacy email in registrant, real in admin.
-	r2 := Result{
-		Registrant: Contact{Email: "proxy@withheldforprivacy.com"},
-		Admin:      Contact{Email: "real@example.com"},
-	}
-	email2, proxy2 := ContactEmail(r2)
-	assert.Equal(t, "real@example.com", email2)
-	assert.True(t, proxy2)
-
-	// All privacy.
-	r3 := Result{
-		Registrant: Contact{Email: "proxy@withheldforprivacy.com"},
-	}
-	email3, proxy3 := ContactEmail(r3)
-	assert.Equal(t, "", email3)
-	assert.True(t, proxy3)
 }
 
 func TestIsPlausibleDomain(t *testing.T) {

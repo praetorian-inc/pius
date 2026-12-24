@@ -3,6 +3,7 @@ package whois
 import (
 	"context"
 	"fmt"
+	"net"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -20,7 +21,8 @@ func stubTCP43RawFn(t *testing.T, responses map[string]string) *[]string {
 	t.Helper()
 
 	dialed := make([]string, 0, maxReferrals)
-	orig := tcp43RawFn
+	originalRaw := tcp43RawFn
+	originalLookup := lookupWhoisSRVFn
 	tcp43RawFn = func(_ context.Context, _ string, server string) (string, error) {
 		dialed = append(dialed, server)
 		raw, ok := responses[server]
@@ -29,9 +31,168 @@ func stubTCP43RawFn(t *testing.T, responses map[string]string) *[]string {
 		}
 		return raw, nil
 	}
-	t.Cleanup(func() { tcp43RawFn = orig })
+	lookupWhoisSRVFn = func(context.Context, string) ([]*net.SRV, error) { return nil, nil }
+	t.Cleanup(func() {
+		tcp43RawFn = originalRaw
+		lookupWhoisSRVFn = originalLookup
+	})
 
 	return &dialed
+}
+
+func TestTCP43Raw_UsesTLDWhoisSRVBeforeIANA(t *testing.T) {
+	const registry = "whois.nic.uk"
+	dialed := stubTCP43RawFn(t, map[string]string{
+		registry: "Registrant Organization: Example Inc\n",
+	})
+	lookupWhoisSRVFn = func(_ context.Context, tld string) ([]*net.SRV, error) {
+		assert.Equal(t, "uk", tld)
+		return []*net.SRV{{Target: registry + ".", Port: 43}}, nil
+	}
+
+	record, server, err := tcp43Raw(context.Background(), "example.org.uk.")
+
+	require.NoError(t, err)
+	assert.Contains(t, record, "Example Inc")
+	assert.Equal(t, registry, server)
+	assert.Equal(t, []string{registry}, *dialed)
+}
+
+func TestTCP43Raw_FallsBackToIANAWithoutWhoisSRV(t *testing.T) {
+	const registry = "whois.nic.example"
+	dialed := stubTCP43RawFn(t, map[string]string{
+		defaultServer: "refer: " + registry + "\n",
+		registry:      "Registrant Organization: Example Inc\n",
+	})
+
+	_, _, err := tcp43Raw(context.Background(), "example.test")
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{defaultServer, registry}, *dialed)
+}
+
+func TestTCP43Lookup_AppliesDNSPTFallback(t *testing.T) {
+	const registry = "whois.dns.pt"
+	stubTCP43RawFn(t, map[string]string{
+		defaultServer: "refer: " + registry + "\n",
+		registry:      readDomainFixture(t, "dns_pt.raw"),
+	})
+
+	result, err := tcp43Lookup(context.Background(), "example.pt")
+
+	require.NoError(t, err)
+	assert.Equal(t, registry, result.WhoisServer)
+	assert.Equal(t, "Example Networks", result.Registrant.Name)
+	assert.Equal(t, "Example Networks", result.RegistrantIdentity)
+	assert.Equal(t, "1 Example Street", result.Registrant.Street)
+	assert.Equal(t, "Lisbon", result.Registrant.City)
+	assert.Equal(t, "Lisbon", result.Registrant.Province)
+	assert.Equal(t, "1000-001", result.Registrant.PostalCode)
+	assert.Equal(t, "PT", result.Registrant.Country)
+	assert.Equal(t, "Example Registrar", result.Admin.Name)
+	assert.Equal(t, "PT", result.Admin.Country)
+	assert.Equal(t, []string{"ns1.example.net", "ns2.example.net"}, result.NameServers)
+}
+
+func TestTCP43Lookup_PreservesRegistryCORecordAfterRegistrarFailure(t *testing.T) {
+	const registry = "whois.registry.co"
+	stubTCP43RawFn(t, map[string]string{
+		defaultServer: "refer: " + registry + "\n",
+		registry:      readDomainFixture(t, "registry_co.raw"),
+	})
+
+	result, err := tcp43Lookup(context.Background(), "example.co")
+
+	require.NoError(t, err)
+	assert.Equal(t, registry, result.WhoisServer)
+	assert.Equal(t, "Example Registrar, LLC", result.Registrar)
+	assert.Equal(t, "unsigned", result.DNSSEC)
+	assert.Empty(t, result.RegistrantIdentity)
+	assert.Empty(t, result.ContactEmail)
+}
+
+func TestTCP43Lookup_RecoversNICChileRecord(t *testing.T) {
+	const registry = "whois.nic.cl"
+	stubTCP43RawFn(t, map[string]string{
+		defaultServer: "refer: " + registry + "\n",
+		registry:      readDomainFixture(t, "nic_cl.raw"),
+	})
+
+	result, err := tcp43Lookup(context.Background(), "example.cl")
+
+	require.NoError(t, err)
+	assert.Equal(t, registry, result.WhoisServer)
+	assert.Equal(t, "Example Media LLC", result.RegistrantIdentity)
+	assert.Equal(t, "Example Registrar", result.Registrar)
+}
+
+func TestTCP43Lookup_RejectsRegistryDenial(t *testing.T) {
+	const registry = "whois.nic.ch"
+	stubTCP43RawFn(t, map[string]string{
+		defaultServer: "refer: " + registry + "\n",
+		registry:      readDomainFixture(t, "nic_ch_denied.raw"),
+	})
+
+	result, err := tcp43Lookup(context.Background(), "example.ch")
+
+	assert.ErrorIs(t, err, errRegistryAccessDenied)
+	assert.Equal(t, DomainResult{}, result)
+}
+
+func TestApplyRawDomainFallback_DispatchesByTLD(t *testing.T) {
+	result := DomainResult{Domain: "example.co.il"}
+	const raw = `% registry record
+domain: example.co.il
+
+# holder record
+descr: Example Ltd.
+e-mail: admin AT example.com
+`
+
+	applyRawDomainFallback(&result, newRawDomainRecord(raw))
+
+	assert.Equal(t, "Example Ltd.", result.Registrant.Organization)
+	assert.Equal(t, "admin@example.com", result.Registrant.Email)
+}
+
+func TestApplyDNSPTFallback_PreservesParsedValues(t *testing.T) {
+	result := DomainResult{
+		Domain: "example.pt",
+		Registrant: Contact{
+			Name:    "Parsed Owner",
+			Country: "GB",
+		},
+	}
+
+	const raw = "Owner Name: Fallback Owner\nOwner Address: 1 Main St\nOwner Country Code: US\n"
+	applyRawDomainFallback(&result, newRawDomainRecord(raw))
+
+	assert.Equal(t, "Parsed Owner", result.Registrant.Name)
+	assert.Equal(t, "GB", result.Registrant.Country)
+	assert.Equal(t, "1 Main St", result.Registrant.Street)
+}
+
+func TestTCP43Raw_RegistryTimeoutDoesNotSalvageBootstrap(t *testing.T) {
+	const registry = "whois.nic.net.sb"
+	originalRaw := tcp43RawFn
+	originalLookup := lookupWhoisSRVFn
+	lookupWhoisSRVFn = func(context.Context, string) ([]*net.SRV, error) { return nil, nil }
+	tcp43RawFn = func(_ context.Context, _ string, server string) (string, error) {
+		if server == defaultServer {
+			return "refer: " + registry + "\n", nil
+		}
+		return "", context.DeadlineExceeded
+	}
+	t.Cleanup(func() {
+		tcp43RawFn = originalRaw
+		lookupWhoisSRVFn = originalLookup
+	})
+
+	raw, server, err := tcp43Raw(context.Background(), "example.sb")
+
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Empty(t, raw)
+	assert.Empty(t, server)
 }
 
 // ENG-5450: a referral naming the bootstrap server with a trailing root dot

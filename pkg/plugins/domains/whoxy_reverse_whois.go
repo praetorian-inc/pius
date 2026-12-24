@@ -3,35 +3,38 @@ package domains
 import (
 	"cmp"
 	"context"
-	"encoding/json"
-	"fmt"
 	"log/slog"
-	"net/url"
 	"os"
-	"time"
 
-	"github.com/praetorian-inc/pius/pkg/client"
+	httpclient "github.com/praetorian-inc/pius/pkg/client"
 	"github.com/praetorian-inc/pius/pkg/lib/strutil"
 	"github.com/praetorian-inc/pius/pkg/plugins"
+	"github.com/praetorian-inc/pius/pkg/whois"
 )
 
 const maxWhoxyPages = 100
 
 func init() {
-	plugins.Register("whoxy-reverse-whois", func() plugins.Plugin { return &WhoxyReverseWhoisPlugin{client: client.New()} })
+	plugins.Register("whoxy-reverse-whois", func() plugins.Plugin {
+		return NewWhoxyReverseWhoisPlugin(nil, "")
+	})
 }
 
 // WhoxyReverseWhoisPlugin discovers related domains via Whoxy reverse WHOIS.
-// Emits FindingDomain with Data["pivot_org"]. Verification happens when Guard
-// runs the whois capability on each discovered domain.
+// Findings retain every typed pivot that returned the domain for deferred
+// WHOIS corroboration in Guard.
 type WhoxyReverseWhoisPlugin struct {
-	client  *client.Client
-	baseURL string // overridable for tests
+	client *whois.WhoxyClient
+	apiKey string
 }
 
-// NewWhoxyReverseWhoisPlugin creates a plugin with an injectable HTTP client.
-func NewWhoxyReverseWhoisPlugin(httpClient *client.Client) *WhoxyReverseWhoisPlugin {
-	return &WhoxyReverseWhoisPlugin{client: httpClient}
+// NewWhoxyReverseWhoisPlugin creates a plugin with an injectable shared HTTP
+// client. apiKey takes precedence over WHOXY_API_KEY.
+func NewWhoxyReverseWhoisPlugin(client *httpclient.Client, apiKey string) *WhoxyReverseWhoisPlugin {
+	return &WhoxyReverseWhoisPlugin{
+		client: whois.NewWhoxyClient(nil, apiKey).WithReverseHTTPClient(client),
+		apiKey: apiKey,
+	}
 }
 
 func (p *WhoxyReverseWhoisPlugin) Name() string { return "whoxy-reverse-whois" }
@@ -43,24 +46,12 @@ func (p *WhoxyReverseWhoisPlugin) Phase() int       { return 0 }
 func (p *WhoxyReverseWhoisPlugin) Mode() string     { return plugins.ModePassive }
 
 func (p *WhoxyReverseWhoisPlugin) Accepts(input plugins.Input) bool {
-	return os.Getenv("WHOXY_API_KEY") != "" && (input.OrgName != "" || input.PersonName != "" || input.Email != "")
+	return p.resolveAPIKey() != "" &&
+		(input.OrgName != "" || input.PersonName != "" || input.Email != "")
 }
 
-func (p *WhoxyReverseWhoisPlugin) apiBase() string {
-	if p.baseURL != "" {
-		return p.baseURL
-	}
-	return "https://api.whoxy.com"
-}
-
-type whoxyResponse struct {
-	TotalPages   int                 `json:"total_pages"`
-	SearchResult []whoxySearchResult `json:"search_result"`
-}
-
-type whoxySearchResult struct {
-	DomainName string `json:"domain_name"`
-	QueryTime  string `json:"query_time"`
+func (p *WhoxyReverseWhoisPlugin) resolveAPIKey() string {
+	return cmp.Or(p.apiKey, os.Getenv("WHOXY_API_KEY"))
 }
 
 // whoxyQuery pairs a Whoxy API parameter name with the search value.
@@ -70,8 +61,6 @@ type whoxyQuery struct {
 }
 
 func (p *WhoxyReverseWhoisPlugin) Run(ctx context.Context, input plugins.Input) ([]plugins.Finding, error) {
-	apiKey := os.Getenv("WHOXY_API_KEY")
-
 	// Build the set of queries from the input. Whoxy distinguishes company
 	// names (&company=) from person names (&name=) from email (&email=).
 	queries := buildWhoxyQueries(input)
@@ -79,46 +68,47 @@ func (p *WhoxyReverseWhoisPlugin) Run(ctx context.Context, input plugins.Input) 
 		return nil, nil
 	}
 
-	pivotOrg := cmp.Or(input.OrgName, input.PersonName, input.Email)
-
-	var allDomains []string
+	var rawDomains []WhoisDomain
 	for _, q := range queries {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		domains, err := p.paginateQuery(ctx, apiKey, q)
+		domains, err := p.paginateQuery(ctx, q)
 		if err != nil {
 			slog.Warn("whoxy-reverse-whois: query failed", "param", q.param, "value", q.value, "error", err)
 			continue
 		}
-		allDomains = append(allDomains, domains...)
+		for _, domain := range domains {
+			rawDomains = append(rawDomains, WhoisDomain{
+				value: domain,
+				parameters: []WhoisParameter{{
+					Field: q.param,
+					Value: q.value,
+				}},
+			})
+		}
 	}
 
-	return domainFindings(p.Name(), pivotOrg, allDomains), nil
+	return reverseWhoisFindings("https://www.whoxy.com/", rawDomains), nil
 }
 
 // buildWhoxyQueries maps Input fields to the correct Whoxy API parameters.
 func buildWhoxyQueries(input plugins.Input) []whoxyQuery {
-	var queries []whoxyQuery
-	if input.OrgName != "" {
-		queries = append(queries, whoxyQuery{param: "company", value: input.OrgName})
-	}
-	if input.PersonName != "" {
-		queries = append(queries, whoxyQuery{param: "name", value: input.PersonName})
-	}
-	if input.Email != "" {
-		queries = append(queries, whoxyQuery{param: "email", value: input.Email})
+	parameters := whoisParametersFromInput(input, stripLegalSuffixPeriods, stripCommas)
+	queries := make([]whoxyQuery, 0, len(parameters))
+	for _, parameter := range parameters {
+		queries = append(queries, whoxyQuery{param: parameter.Field, value: parameter.Value})
 	}
 	return queries
 }
 
-func (p *WhoxyReverseWhoisPlugin) paginateQuery(ctx context.Context, apiKey string, q whoxyQuery) ([]string, error) {
+func (p *WhoxyReverseWhoisPlugin) paginateQuery(ctx context.Context, q whoxyQuery) ([]string, error) {
 	var domains []string
 	page := 1
 	totalPages := 1
 
 	for {
-		resp, err := p.fetchPage(ctx, apiKey, q.param, q.value, page)
+		resp, err := p.client.ReverseLookup(ctx, q.param, q.value, page)
 		if err != nil {
 			if page == 1 {
 				return nil, err
@@ -130,7 +120,7 @@ func (p *WhoxyReverseWhoisPlugin) paginateQuery(ctx context.Context, apiKey stri
 			totalPages = resp.TotalPages
 		}
 		for _, result := range resp.SearchResult {
-			if result.DomainName != "" && !whoxyRecordStale(result.QueryTime) {
+			if result.DomainName != "" && !reverseWhoisRecordStale(result.QueryTime) {
 				domains = append(domains, result.DomainName)
 			}
 		}
@@ -141,30 +131,4 @@ func (p *WhoxyReverseWhoisPlugin) paginateQuery(ctx context.Context, apiKey stri
 	}
 
 	return strutil.Unique(domains), nil
-}
-
-func (p *WhoxyReverseWhoisPlugin) fetchPage(ctx context.Context, apiKey, param, value string, page int) (whoxyResponse, error) {
-	reqURL := fmt.Sprintf(
-		"%s/?key=%s&reverse=whois&%s=%s&mode=micro&page=%d",
-		p.apiBase(), url.QueryEscape(apiKey), param, url.QueryEscape(value), page,
-	)
-
-	body, err := p.client.Get(ctx, reqURL)
-	if err != nil {
-		return whoxyResponse{}, fmt.Errorf("request failed")
-	}
-
-	var resp whoxyResponse
-	if err := json.Unmarshal(body, &resp); err != nil {
-		return whoxyResponse{}, fmt.Errorf("parse response: %w", err)
-	}
-	return resp, nil
-}
-
-func whoxyRecordStale(queryTime string) bool {
-	t, err := time.Parse(time.DateTime, queryTime)
-	if err != nil {
-		return true
-	}
-	return t.Before(time.Now().AddDate(-10, 0, 0))
 }

@@ -4,7 +4,7 @@
 
 > Discover domains, subdomains, and IP ranges (CIDRs) owned by any organization using certificate transparency, RIR registries, passive DNS, and 26 extensible plugins.
 
-[![CI](https://github.com/praetorian-inc/pius/actions/workflows/ci.yaml/badge.svg)](https://github.com/praetorian-inc/pius/actions/workflows/ci.yaml)
+[![CI](https://github.com/praetorian-inc/pius/actions/workflows/ci.yml/badge.svg)](https://github.com/praetorian-inc/pius/actions/workflows/ci.yml)
 [![Go Version](https://img.shields.io/github/go-mod/go-version/praetorian-inc/pius)](go.mod)
 [![License](https://img.shields.io/github/license/praetorian-inc/pius)](LICENSE)
 [![Go Report Card](https://goreportcard.com/badge/github.com/praetorian-inc/pius)](https://goreportcard.com/report/github.com/praetorian-inc/pius)
@@ -135,6 +135,7 @@ Most domain plugins run in Phase 0 (independent, concurrent). Late-stage plugins
 | `passive-dns` | SecurityTrails passive DNS | `SECURITYTRAILS_API_KEY` | Passive | Historical subdomain records |
 | `reverse-whois` | ViewDNS reverse WHOIS | `VIEWDNS_API_KEY` | Passive | 50 confidence (unverified → needs-review); registrant email matching |
 | `whoxy-reverse-whois` | Whoxy reverse WHOIS API | `WHOXY_API_KEY` | Passive | Paginated lookup; stale-record filter; 50 confidence (unverified → needs-review) |
+| `whoisfreaks-reverse-whois` | WhoisFreaks reverse WHOIS API | `WHOISFREAKS_API_KEY` | Passive | Exact company/owner/email; org names query both indexes; legal-suffix punctuation aliases; paginated; stale-record filter; 50 confidence (unverified → needs-review) |
 | `builtwith` | BuiltWith tag lookup API | `BUILTWITH_API_KEY` | Passive | Phase 3; correlates domains via shared analytics tracking codes |
 | `dns-brute` | Local DNS resolver | None | **Active** | 50 concurrent goroutines; embedded wordlist |
 | `dns-zone-transfer` | DNS AXFR | None | **Active** | Extracts A, AAAA, CNAME, MX, SRV records |
@@ -143,7 +144,7 @@ Most domain plugins run in Phase 0 (independent, concurrent). Late-stage plugins
 | `dns-permutation` | Discovered subdomains (Phase 0) | None | **Active** | Phase 3; altdns-style permutations; wildcard filtering |
 | `google-dorks` | Google Knowledge Graph | None | Passive | Carousel scraping for subsidiary companies |
 | `reverse-ip` | PTR records, HackerTarget, ViewDNS | `VIEWDNS_API_KEY` (optional) | Passive | Phase 3; consumes CIDRs from Phase 2 |
-| `wikidata` | Wikidata SPARQL | None | Passive | P749/P355/P127 corporate relationships; 24h cache |
+| `wikidata` | Wikidata SPARQL + entity API | None | Passive | P749/P355 subsidiaries and P127 owned properties with dates, proportion/rank checks, references, and parent/owner conflict reconciliation; 24h cache; [details](pkg/plugins/domains/WIKIDATA.md) |
 | `censys-org` | Censys Platform API v3 | `CENSYS_API_TOKEN`, `CENSYS_ORG_ID` | **Active** | Searches host/cert data by org; emits domains + CIDRs; requires Starter+ plan; caches 24h |
 
 ### CIDR Plugins
