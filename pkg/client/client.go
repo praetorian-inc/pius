@@ -54,23 +54,24 @@ func NewNoRetry() *Client {
 	}
 }
 
-// sanitizeURL redacts sensitive query parameters (API keys, tokens) from URLs
-// to prevent accidental credential exposure in error messages and logs.
 func sanitizeURL(rawURL string) string {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		return "[invalid URL]"
 	}
-	q := parsed.Query()
+	q, err := url.ParseQuery(parsed.RawQuery)
+	if err != nil {
+		return "[invalid URL]"
+	}
 	redacted := false
-	for _, key := range sensitiveQueryKeys {
-		if q.Has(key) {
-			q.Set(key, "REDACTED")
+	for key := range q {
+		if isSensitiveQueryKey(key) {
+			q.Set(key, redactionMarker)
 			redacted = true
 		}
 	}
 	if !redacted {
-		return rawURL // Return original if nothing to redact
+		return rawURL
 	}
 	parsed.RawQuery = q.Encode()
 	return parsed.String()
@@ -129,8 +130,7 @@ func SanitizeErrorText(s string, maxBytes int, secrets ...string) string {
 	return truncateSnippet(redacted, maxBytes)
 }
 
-// do is the shared retry loop for GET and POST requests.
-func (c *Client) do(ctx context.Context, method, url string, body []byte, headers map[string]string) ([]byte, error) {
+func (c *Client) do(ctx context.Context, method, rawURL string, body []byte, headers map[string]string) ([]byte, error) {
 	var retryErrs []error
 	for attempt := 0; attempt < c.retries; attempt++ {
 		if attempt > 0 {
@@ -147,7 +147,7 @@ func (c *Client) do(ctx context.Context, method, url string, body []byte, header
 			bodyReader = bytes.NewReader(body)
 		}
 
-		req, err := http.NewRequestWithContext(ctx, method, url, bodyReader)
+		req, err := http.NewRequestWithContext(ctx, method, rawURL, bodyReader)
 		if err != nil {
 			return nil, fmt.Errorf("build request: %w", err)
 		}
@@ -158,27 +158,33 @@ func (c *Client) do(ctx context.Context, method, url string, body []byte, header
 
 		resp, err := c.http.Do(req)
 		if err != nil {
+			var urlErr *url.Error
+			if errors.As(err, &urlErr) {
+				safeErr := *urlErr
+				safeErr.URL = sanitizeURL(urlErr.URL)
+				err = &safeErr
+			}
 			retryErrs = append(retryErrs, fmt.Errorf("attempt %d: %w", attempt+1, err))
 			continue
 		}
 
 		if resp.StatusCode == http.StatusTooManyRequests {
 			_ = resp.Body.Close()
-			retryErrs = append(retryErrs, fmt.Errorf("attempt %d: rate limited by %s", attempt+1, sanitizeURL(url)))
+			retryErrs = append(retryErrs, fmt.Errorf("attempt %d: rate limited by %s", attempt+1, sanitizeURL(rawURL)))
 			continue
 		}
 		if resp.StatusCode >= 500 {
 			_ = resp.Body.Close()
-			retryErrs = append(retryErrs, fmt.Errorf("attempt %d: server error %d from %s", attempt+1, resp.StatusCode, sanitizeURL(url)))
+			retryErrs = append(retryErrs, fmt.Errorf("attempt %d: server error %d from %s", attempt+1, resp.StatusCode, sanitizeURL(rawURL)))
 			continue
 		}
 		if resp.StatusCode != http.StatusOK {
-			snippet := readErrorSnippet(resp.Body, url, req.Header)
+			snippet := readErrorSnippet(resp.Body, rawURL, req.Header)
 			_ = resp.Body.Close()
 			if snippet == "" {
-				return nil, fmt.Errorf("unexpected status %d from %s", resp.StatusCode, sanitizeURL(url))
+				return nil, fmt.Errorf("unexpected status %d from %s", resp.StatusCode, sanitizeURL(rawURL))
 			}
-			return nil, fmt.Errorf("unexpected status %d from %s: %s", resp.StatusCode, sanitizeURL(url), snippet)
+			return nil, fmt.Errorf("unexpected status %d from %s: %s", resp.StatusCode, sanitizeURL(rawURL), snippet)
 		}
 
 		respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize+1))
@@ -187,7 +193,7 @@ func (c *Client) do(ctx context.Context, method, url string, body []byte, header
 			return nil, fmt.Errorf("read response: %w", err)
 		}
 		if int64(len(respBody)) > maxResponseSize {
-			return nil, fmt.Errorf("response too large (>%d bytes) from %s", maxResponseSize, sanitizeURL(url))
+			return nil, fmt.Errorf("response too large (>%d bytes) from %s", maxResponseSize, sanitizeURL(rawURL))
 		}
 		return respBody, nil
 	}
